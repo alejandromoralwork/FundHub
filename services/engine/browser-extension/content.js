@@ -654,7 +654,7 @@
   // (never touches them; LBR dropped the captcha for certificate login, the access-limit page remains), after AUTOPILOT_MAX companies, after 3 failures in a row, or when the list is empty.
   // State lives in chrome.storage.local (settings.autopilot), so it survives the page loads it causes.
   const AUTOPILOT_MAX = 100; // companies per run
-  const AUTOPILOT_PAUSE_MS = [20_000, 40_000]; // between two companies
+  const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
   const AUTOPILOT_PAGE_TIMEOUT_MS = 90_000; // a company page that never becomes savable counts as a failure
   let apTimer = null;
   let apTick = null;
