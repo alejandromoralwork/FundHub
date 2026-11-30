@@ -144,3 +144,19 @@ test("document filings: only the useful filing types keep their PDF", () => {
   assert.equal(keep("Investment funds - Management regulations"), true);
   assert.equal(filingWantsDocument("Resignation", [], "all"), true);
 });
+
+test("document links: signed, short-lived, bound to one document", async () => {
+  const { signDocumentLink, verifyDocumentLink } = await import("@fundhub/engine-db/core/document-link");
+  const sha = "a".repeat(64);
+  const other = "b".repeat(64);
+  const now = Date.UTC(2026, 10, 30, 12);
+  const q = new URLSearchParams(signDocumentLink(sha, "s3cret", now));
+  const [exp, sig] = [q.get("exp"), q.get("sig")];
+  assert.equal(verifyDocumentLink(sha, exp, sig, "s3cret", now + 60_000), true);
+  assert.equal(verifyDocumentLink(sha, exp, sig, "s3cret", now + 11 * 60_000), false); // expired
+  assert.equal(verifyDocumentLink(other, exp, sig, "s3cret", now), false); // another document
+  assert.equal(verifyDocumentLink(sha, exp, sig, "wrong", now), false); // another secret
+  assert.equal(verifyDocumentLink(sha, String(Number(exp) + 3600), sig, "s3cret", now), false); // stretched expiry
+  assert.equal(verifyDocumentLink(sha, exp, sig, "", now), false); // links disabled
+  assert.equal(verifyDocumentLink("../etc/passwd", exp, sig, "s3cret", now), false);
+});

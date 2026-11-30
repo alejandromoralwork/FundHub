@@ -16,7 +16,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { Alert, Button, Card, Checkbox, Col, DatePicker, Descriptions, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Table, Tabs, Tag, Typography } from "antd";
-import { EditOutlined, PlusOutlined } from "@ant-design/icons";
+import { DownloadOutlined, EditOutlined, FilePdfOutlined, PlusOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import { COMPANY_KINDS, COMPANY_STATUSES, RELATION_KINDS } from "@fundhub/engine-db/enums";
 import type { categoryOptions, entityDetail } from "@/lib/engine-data";
@@ -592,7 +592,12 @@ export function EntityView({ d, categories, canEdit }: { d: Detail; categories: 
                     { title: "Type", dataIndex: "type" },
                     { title: "Details", dataIndex: "details", render: (v: string[]) => v.join(" · ") },
                     { title: "Corrections", render: (_, f) => [f.corrects && `corrects ${f.corrects}`, f.correctedBy && `corrected by ${f.correctedBy}`].filter(Boolean).join(" · ") },
-                    { title: "PDF", render: (_, f) => (f.documentSha256 ? <Tag color="green">stored</Tag> : f.hasDocuments ? <Tag>not yet</Tag> : "—"), width: 80 },
+                    { title: "PDF", width: 110, render: (_, f) => f.documentSha256 ? (
+                      <Space size={4}>
+                        <a href={`/admin/api/engine/documents/${f.documentSha256}`} target="_blank" rel="noopener noreferrer" title="Open the PDF"><FilePdfOutlined /> Open</a>
+                        <a href={`/admin/api/engine/documents/${f.documentSha256}?download=1`} title="Download the PDF"><DownloadOutlined /></a>
+                      </Space>
+                    ) : f.hasDocuments ? <Tag>not yet</Tag> : "—" },
                   ]} />
               ),
             },

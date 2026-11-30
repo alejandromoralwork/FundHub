@@ -103,7 +103,7 @@ The engine's HTTP service that the Chrome extension talks to: receives LBR pages
 
 | | |
 |---|---|
-| Address | `https://<vm>/engine/*` → `127.0.0.1:4477`; every request needs `Authorization: Bearer <CAPTURE_TOKEN>` (no 2FA: it is a machine client) |
+| Address | `https://<vm>/engine/*` → `127.0.0.1:4477`; every request needs `Authorization: Bearer <CAPTURE_TOKEN>` (no 2FA: it is a machine client), except `GET /doc/<sha256>?exp&sig`: a stored PDF behind a 10-minute link the Console signs with `DOCUMENT_LINK_SECRET` after its own login + 2FA (Console route `/admin/api/engine/documents/<sha>`) |
 | Operate | code-server: *Terminal → Run Task → Capture server: start / restart / stop / logs*, or `npm run capture:start` / `capture:restart`; logs `journalctl -u fundhub-capture -f` |
 | Token | `npm run capture:token` (reads `services/engine/.env`) |
 | Captures | Also saved as gzip JSON files in `CAPTURES_DIR` (`/srv/fundhub-data/engine/captures` with the data disk, else `services/engine/.engine-data/captures/`); `npm run engine -- rcs:import-captures` re-imports them (`.json` and `.json.gz`) |

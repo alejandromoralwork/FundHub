@@ -28,6 +28,7 @@ import { documents, filings, type RoundScope } from "@fundhub/engine-db/schema";
 import { withActor } from "@fundhub/engine-db/core/entity";
 import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, filingWantsDocument } from "@fundhub/engine-db/core/document-scope";
 import { cssfLinkedSql } from "@fundhub/engine-db/core/registry";
+import { isDocumentSha, verifyDocumentLink } from "@fundhub/engine-db/core/document-link";
 import { nextSweepItems, planSweep, recordSearch, resetSkippedSweep, skipSweepTerm, sweepStats } from "@fundhub/engine-db/core/sweep";
 import { activeRound, closeRound, listRounds, nextItems, recordDocument, recordVisit, resetSkipped, roundStats, skipItem, startRound } from "@fundhub/engine-db/core/rounds";
 import { config } from "./config";
@@ -105,6 +106,35 @@ async function readJson<T>(req: IncomingMessage): Promise<T> {
     chunks.push(c as Buffer);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as T;
+}
+
+/** Kind: constant. Secret the Console signs document links with (see core/document-link.ts). Unset = no links. */
+const DOCUMENT_LINK_SECRET = process.env.DOCUMENT_LINK_SECRET?.trim() || "";
+
+/**
+ * Kind: async function. GET /doc/<sha256>?exp=…&sig=… — a stored PDF, opened from the Console with a signed
+ * short-lived link (no capture token: the browser follows a redirect). Read-only; 404 when unknown or the link is
+ * invalid / expired (nothing tells a stranger whether a document exists).
+ */
+async function serveDocument(res: ServerResponse, url: URL, blobs: ReturnType<typeof makeBlobStore>) {
+  const sha = url.pathname.slice("/doc/".length);
+  const notFound = () => {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(DOCUMENT_LINK_SECRET ? "Document not found or link expired — open it again from the Console." : "Document links are not enabled (DOCUMENT_LINK_SECRET).");
+  };
+  if (!isDocumentSha(sha) || !verifyDocumentLink(sha, url.searchParams.get("exp"), url.searchParams.get("sig"), DOCUMENT_LINK_SECRET)) return notFound();
+  const [doc] = await db.select({ blobKey: documents.blobKey, mime: documents.mime, filingNumber: documents.filingNumber }).from(documents).where(eq(documents.sha256, sha)).limit(1);
+  const body = doc ? await blobs.get(doc.blobKey) : null;
+  if (!doc || !body) return notFound();
+  const name = `${(doc.filingNumber ?? sha.slice(0, 12)).replace(/[^A-Za-z0-9_-]/g, "")}.pdf`;
+  res.writeHead(200, {
+    "Content-Type": doc.mime || "application/pdf",
+    "Content-Length": body.length,
+    "Content-Disposition": `${url.searchParams.get("download") ? "attachment" : "inline"}; filename="${name}"`,
+    "Cache-Control": "private, max-age=600",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
 }
 
 /** Kind: function. Sends JSON with the CORS headers for LBR. */
@@ -439,6 +469,7 @@ export async function startCaptureServer() {
       if (!allowedOrigin(origin)) return send(res, 403, { ok: false, error: "origin not allowed" });
       const reply = (status: number, body: unknown) => send(res, status, body, origin);
       if (req.method === "OPTIONS") return reply(204, {});
+      if (req.method === "GET" && req.url?.startsWith("/doc/")) return await serveDocument(res, new URL(req.url, "http://localhost"), blobs);
       if (!authorized(req)) return reply(401, { ok: false, error: "unauthorized: set the engine token in the extension popup (Connection)" });
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${CAPTURE_PORT}`);
       // The work list: the active round's pending companies, or (no round) the not-yet-captured companies.

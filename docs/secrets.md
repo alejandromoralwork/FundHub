@@ -30,6 +30,7 @@ Every password, key and token FundHub depends on, where it lives, and what happe
 | Secret | Lives in | Regenerate |
 |---|---|---|
 | Extension token `CAPTURE_TOKEN` | `services/engine/.env` | New random value, restart `fundhub-capture`, update every extension |
+| PDF link secret `DOCUMENT_LINK_SECRET` | `services/engine/.env` and the Console (Vercel env, with `ENGINE_PUBLIC_URL=https://<vm>/engine`) | New value (`openssl rand -hex 32`) in both, restart `fundhub-capture`, redeploy the Console; open links expire within 10 min anyway |
 | Engine DB password | `services/engine/.env`, `packages/engine-db/.env` | `ALTER ROLE fundhub_engine PASSWORD …` |
 | Neon role passwords (`neondb_owner`, `fundhub_admin`, `fundhub_web`, `fundhub_scraper`, `fundhub_analyst_ro`) | Neon + Vercel env vars | Neon SQL Editor `ALTER ROLE …` (or `npm run db:roles`), then update Vercel and redeploy |
 | Data module keys | `services/scraper/.env` | New key in the Anthropic console; role password as above |
