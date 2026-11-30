@@ -83,6 +83,18 @@ const MAX_BODY = 20_000_000;
 /** Kind: class. A request body over MAX_BODY: answered with HTTP 413 (the extension says "too large"). */
 class BodyTooLargeError extends Error {}
 
+/** Kind: function. Reads a raw request body (max 20 MB), e.g. a PDF sent as bytes. */
+async function readRaw(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > MAX_BODY) throw new BodyTooLargeError(`Body too large (over ${MAX_BODY / 1_000_000} MB)`);
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
 /** Kind: function. Reads a JSON request body (max 20 MB). */
 async function readJson<T>(req: IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
@@ -350,7 +362,7 @@ export async function linkPendingDocuments(rcs?: string) {
 }
 
 /** Kind: type alias. A filing document sent by the extension: base64 bytes + where it came from. */
-type DocumentBody = { url: string; contentType?: string; data: string; filingNumber?: string | null; rcs?: string | null };
+type DocumentBody = { url: string; contentType?: string; data?: string; bytes?: Buffer; filingNumber?: string | null; rcs?: string | null };
 
 /** Kind: function. Do these bytes look like a PDF? (The file starts with "%PDF-", possibly after a few bytes.) */
 export const isPdf = (bytes: Buffer) => bytes.subarray(0, 1024).includes("%PDF-");
@@ -364,7 +376,7 @@ export const isPdf = (bytes: Buffer) => bytes.subarray(0, 1024).includes("%PDF-"
  * (core/document-scope.ts).
  */
 export async function storeDocument(body: DocumentBody, blobs = makeBlobStore(config().storage)) {
-  const bytes = Buffer.from(body.data, "base64");
+  const bytes = body.bytes ?? Buffer.from(body.data ?? "", "base64");
   const mime = (body.contentType ?? "application/pdf").split(";")[0].trim();
   const scopeLabel = documentScopeLabel();
   if (!bytes.length) return { ok: false, error: "empty document" };
@@ -508,8 +520,13 @@ export async function startCaptureServer() {
         return reply(200, { ok: true, rcs, filings: rows });
       }
       if (req.method === "POST" && url.pathname === "/document") {
-        const body = await readJson<DocumentBody>(req);
-        if (!body?.data || !body.url?.startsWith(ALLOWED_ORIGIN)) return reply(400, { ok: false, error: "Not an LBR document" });
+        // Extension 0.8.4+: the PDF as raw bytes (25% less to upload than base64 JSON), details in the query.
+        // Older versions: JSON with base64 `data`.
+        const raw = /^application\/pdf/i.test(req.headers["content-type"] ?? "");
+        const body: DocumentBody = raw
+          ? { url: url.searchParams.get("url") ?? "", contentType: "application/pdf", bytes: await readRaw(req), filingNumber: url.searchParams.get("filing") || null, rcs: url.searchParams.get("rcs") || null }
+          : await readJson<DocumentBody>(req);
+        if (!(body?.data || body?.bytes?.length) || !body.url?.startsWith(ALLOWED_ORIGIN)) return reply(400, { ok: false, error: "Not an LBR document" });
         const out = await storeDocument(body, blobs);
         let path = "";
         try {
@@ -529,11 +546,20 @@ export async function startCaptureServer() {
       }
       return reply(404, { ok: false, error: "not found" });
     } catch (err) {
+      // The browser gave up on an upload (closed tab, network drop): one line, not a stack trace.
+      if ((err as NodeJS.ErrnoException)?.code === "ECONNRESET" || (err as Error)?.message === "aborted") {
+        console.log(`✘ upload aborted by the browser (${req.method} ${req.url?.split("?")[0]})`);
+        return;
+      }
       if (err instanceof BodyTooLargeError) return send(res, 413, { ok: false, code: "toolarge", error: err.message }, req.headers.origin);
       console.error("capture error:", err);
       return send(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) }, req.headers.origin);
     }
   });
+  // Large PDFs over a slow uplink can take minutes: Node's default (5 min for a whole request, checked every
+  // 30 s, answered with 408) cut uploads off. Allow 15 min; headers must still arrive within 1 min.
+  server.requestTimeout = 15 * 60_000;
+  server.headersTimeout = 60_000;
   server.listen(CAPTURE_PORT, CAPTURE_HOST, () => {
     console.log(`📥 FundHub capture server on http://${CAPTURE_HOST}:${CAPTURE_PORT} — accepting LBR pages and documents (snippet / FundHub extension) only.`);
     console.log(CAPTURE_TOKEN ? "   Token required (CAPTURE_TOKEN set): remote access through the proxy is enabled." : "   No CAPTURE_TOKEN: local requests only (proxied requests are refused).");

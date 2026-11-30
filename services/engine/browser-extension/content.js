@@ -495,6 +495,8 @@
   const DOC_PAUSE_MS = [1500, 3000];
   /** Document uploads still on their way to the engine. */
   const uploads = new Set();
+  /** At most this many uploads at once: more only share the same uplink and time out (HTTP 408). */
+  const MAX_UPLOADS = 2;
   const paginator = () => document.querySelector('[id$="_deposit-list-table_paginate"]');
   /** Highest page number shown in the paginator (1 when there is no paginator). */
   const filingPageCount = () => Math.max(1, ...[...(paginator()?.querySelectorAll("span.page") || [])].map((x) => Number(x.textContent.trim()) || 1));
@@ -607,6 +609,8 @@
           bulk.resolve = resolve;
           setTimeout(() => resolve(false), 20_000);
         });
+        // Back-pressure: wait while the uplink is busy, instead of piling up uploads that then time out.
+        while (uploads.size >= MAX_UPLOADS) await Promise.race([...uploads]);
         lastClick = { filing, at: Date.now() };
         clickElement(ctl);
         const ok = await got; // resolves when the PDF reaches the page; its upload continues in the background

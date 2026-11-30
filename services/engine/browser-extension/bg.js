@@ -37,9 +37,45 @@ async function call(path, body) {
   if (res.status === 502 || res.status === 503 || res.status === 504)
     return { ok: false, code: "down", error: "The capture server on the VM is not running — start it (code-server: Run Task → Capture server: start)" };
   if (res.status === 413) return { ok: false, code: "toolarge", error: "Too large for the engine proxy (" + res.status + ")" };
+  if (res.status === 408) return { ok: false, code: "timeout", error: "Upload timed out (slow connection) — it is retried" };
   const ct = res.headers.get("content-type") || "";
   if (!ct.includes("application/json")) return { ok: false, code: "notengine", error: "Not a FundHub engine at " + base + " (HTTP " + res.status + ")" };
   return res.json();
+}
+
+/**
+ * Sends a filing PDF to the engine as raw bytes (25% less than base64 JSON), details in the query string.
+ * Retries a network drop, a timeout or an engine restart (3 s, 10 s, 30 s); the PDF is kept in memory meanwhile.
+ */
+async function uploadDocument(p) {
+  const bin = atob(p.data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const q = new URLSearchParams({ url: p.url || "" });
+  if (p.filingNumber) q.set("filing", p.filingNumber);
+  if (p.rcs) q.set("rcs", p.rcs);
+  const { base, token } = await engine();
+  const headers = { "Content-Type": "application/pdf", "X-FundHub-Ext": chrome.runtime.getManifest().version };
+  if (token) headers.Authorization = "Bearer " + token;
+  let last = null;
+  for (const wait of [0, 3000, 10000, 30000]) {
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    try {
+      const res = await fetch(base + "/document?" + q, { method: "POST", headers, body: bytes });
+      if (res.status === 408 || res.status === 502 || res.status === 503 || res.status === 504) {
+        last = { ok: false, code: res.status === 408 ? "timeout" : "down", error: "Upload failed (HTTP " + res.status + ") — retried" };
+        continue;
+      }
+      if (res.status === 401) return { ok: false, code: "token", error: "Engine token missing or wrong — set it in the popup (Settings)" };
+      if (res.status === 413) return { ok: false, code: "toolarge", error: "Document too large for the engine (over 20 MB)" };
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.includes("application/json")) return { ok: false, code: "notengine", error: "Not a FundHub engine at " + base + " (HTTP " + res.status + ")" };
+      return res.json();
+    } catch (err) {
+      last = { ok: false, code: "offline", error: "Cannot reach the engine at " + base + " — retried" };
+    }
+  }
+  return { ...last, error: (last && last.error ? last.error.replace(" — retried", "") : "Upload failed") + " after 4 tries" };
 }
 
 /** Opens a URL in the active tab if it is an LBR tab, otherwise in a new tab. */
@@ -70,7 +106,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "capture":
           return reply(await call("/capture", msg.payload));
         case "document": {
-          const r = await call("/document", msg.payload);
+          const r = await uploadDocument(msg.payload);
           if (r.ok) {
             docs++;
             badge();

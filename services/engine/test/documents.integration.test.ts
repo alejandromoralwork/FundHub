@@ -154,7 +154,8 @@ test("storeDocument: checks first, stores each PDF once, links it to its filing"
     assert.equal(unknownFiling.ok, false);
     assert.match(String(unknownFiling.error), /not known yet/);
 
-    const first = await send(pdf, filingIn, rcsIn);
+    // Extension 0.8.4+ sends raw bytes instead of base64.
+    const first = await storeDocument({ url: url(filingIn), contentType: "application/pdf", bytes: pdf, filingNumber: filingIn, rcs: rcsIn }, blobs);
     assert.equal(first.ok, true);
     assert.equal("linked" in first && first.linked, true);
     const [doc] = await db.select().from(documents).where(eq(documents.sha256, sha256(pdf)));
