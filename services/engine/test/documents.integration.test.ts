@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { eq, inArray, sql } from "drizzle-orm";
 import { db, pool } from "@fundhub/engine-db/client";
-import { documentScopeSql } from "@fundhub/engine-db/core/document-scope";
+import { documentScopeSql, filingDocumentSql } from "@fundhub/engine-db/core/document-scope";
 import { recomputeCompany } from "@fundhub/engine-db/core/entity";
 import { validCompanySql } from "@fundhub/engine-db/core/registry";
 import { companies, companyGroupMembers, companyGroups, companyIdentifiers, documents, filings, reviewPolicies, sourceRecords } from "@fundhub/engine-db/schema";
@@ -242,6 +242,42 @@ test("monthly loop: a page held for review still writes its filings, so new docu
     clearPolicyCache();
     if (srId) await db.delete(sourceRecords).where(eq(sourceRecords.id, srId));
     await db.execute(sql`delete from core.companies where canonical_name = ${`${tag} Held SA`}`);
+  }
+});
+
+test("management regulations: only the company's most recent one keeps its PDF (store and purge)", { skip }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fh-mr-"));
+  const blobs = new FsBlobStore(dir);
+  const n = String(Date.now()).slice(-8);
+  const [oldF, midF, newF] = [`L3${n}`, `L2${n}`, `L1${n}`];
+  const oldPdf = Buffer.from(`%PDF-1.7 ${tag} regs 2010`), midPdf = Buffer.from(`%PDF-1.7 ${tag} regs 2015`), newPdf = Buffer.from(`%PDF-1.7 ${tag} regs 2020`);
+  const key = (pdf: Buffer) => `docs/${sha256(pdf).slice(0, 2)}/${sha256(pdf)}.pdf`;
+  const [rec] = await db.insert(sourceRecords).values({ source: "rcs", externalId: `B5${n}` }).returning({ id: sourceRecords.id });
+  try {
+    // Two older ones already stored (saved under the previous rule), the newest not yet.
+    for (const [pdf, f, type, date] of [[oldPdf, oldF, "Investment funds - Management regulations", "2010-01-05"], [midPdf, midF, "Investment funds - Amended management regulations", "2015-06-01"]] as const) {
+      await blobs.put(key(pdf), pdf);
+      await db.insert(documents).values({ sha256: sha256(pdf), blobKey: key(pdf), mime: "application/pdf", bytes: pdf.length, filingNumber: f });
+      await db.insert(filings).values({ filingNumber: f, sourceRecordId: rec.id, type, filingDate: date, hasDocuments: true, documentSha256: sha256(pdf) });
+    }
+    await db.insert(filings).values({ filingNumber: newF, sourceRecordId: rec.id, type: "Investment funds - Management regulations", filingDate: "2020-03-01", hasDocuments: true });
+    const wanted = async () =>
+      Object.fromEntries((await db.execute<{ n: string; w: boolean }>(sql`select f.filing_number as n, ${filingDocumentSql("f")} as w from clean.filings f where f.source_record_id = ${rec.id}`)).rows.map((r) => [r.n, r.w]));
+    assert.deepEqual(await wanted(), { [oldF]: false, [midF]: false, [newF]: true });
+    // An older one sent again is refused with its reason.
+    const older = await storeDocument({ url: `https://www.lbr.lu/x/${oldF}`, contentType: "application/pdf", bytes: Buffer.from(`%PDF-1.7 ${tag} other`), filingNumber: oldF }, blobs);
+    assert.equal(older.ok, false);
+    assert.match(String(older.error), /newer/);
+    // The purge removes both older PDFs.
+    const res = await purgeUnwantedDocuments(blobs, { apply: true });
+    assert.ok(res.documents >= 2);
+    assert.equal(await blobs.exists(key(oldPdf)), false);
+    assert.equal(await blobs.exists(key(midPdf)), false);
+    assert.equal((await db.select().from(documents).where(inArray(documents.sha256, [sha256(oldPdf), sha256(midPdf)]))).length, 0);
+  } finally {
+    await db.delete(sourceRecords).where(eq(sourceRecords.id, rec.id));
+    await db.delete(documents).where(inArray(documents.sha256, [sha256(oldPdf), sha256(midPdf)]));
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

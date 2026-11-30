@@ -141,7 +141,8 @@ test("document filings: only the useful filing types keep their PDF", () => {
   assert.equal(keep("Modification", ["Liquidation"]), true);
   assert.equal(keep("Court order - Bankruptcy"), false);
   assert.equal(keep("Project of merger"), false);
-  assert.equal(keep("Investment funds - Management regulations"), true);
+  assert.equal(keep("Investment funds - Management regulations"), true); // the company's latest one…
+  assert.equal(filingWantsDocument("Investment funds - Amended management regulations", [], "selected", false), false); // …not older ones
   assert.equal(filingWantsDocument("Resignation", [], "all"), true);
 });
 

@@ -26,7 +26,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@fundhub/engine-db/client";
 import { documents, filings, type RoundScope } from "@fundhub/engine-db/schema";
 import { withActor } from "@fundhub/engine-db/core/entity";
-import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, filingWantsDocument } from "@fundhub/engine-db/core/document-scope";
+import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, isLatestOnlyType } from "@fundhub/engine-db/core/document-scope";
 import { cssfLinkedSql } from "@fundhub/engine-db/core/registry";
 import { isDocumentSha, verifyDocumentLink } from "@fundhub/engine-db/core/document-link";
 import { nextSweepItems, planSweep, recordSearch, resetSkippedSweep, skipSweepTerm, sweepStats } from "@fundhub/engine-db/core/sweep";
@@ -417,14 +417,17 @@ export async function storeDocument(body: DocumentBody, blobs = makeBlobStore(co
   // The filing, when its company page was captured: its company, and whether it already has its document.
   const [filing] = filingNumber
     ? (
-        await db.execute<{ doc: string | null; rcs: string; company_id: string | null; type: string; details: string[] }>(sql`
-          select f.document_sha256 as doc, s.external_id as rcs, s.company_id, f.type, f.details from clean.filings f
+        await db.execute<{ doc: string | null; rcs: string; company_id: string | null; type: string; details: string[]; wanted: boolean }>(sql`
+          select f.document_sha256 as doc, s.external_id as rcs, s.company_id, f.type, f.details, ${filingDocumentSql("f")} as wanted from clean.filings f
           join staging.source_records s on s.id = f.source_record_id where f.filing_number = ${filingNumber}`)
       ).rows
     : [];
   // Only some filing types keep their document; the type is known only once the company page is saved.
   if (!filing) return { ok: false, error: `Not saved: filing ${filingNumber ?? "?"} is not known yet — save the company page first (its "List of filings" tab).` };
-  if (!filingWantsDocument(filing.type, filing.details ?? [])) return { ok: false, skipped: true, error: `Not saved: "${filing.type}" is not a kept filing type (${documentFilingsLabel()}).` };
+  if (!filing.wanted)
+    return isLatestOnlyType(filing.type)
+      ? { ok: false, skipped: true, error: `Not saved: a newer "${filing.type}" filing exists — only the most recent management regulations are kept.` }
+      : { ok: false, skipped: true, error: `Not saved: "${filing.type}" is not a kept filing type (${documentFilingsLabel()}).` };
   if (filing && sentRcs && filing.rcs !== sentRcs) return { ok: false, error: `Not saved: filing ${filingNumber} belongs to ${filing.rcs}, not ${sentRcs}.` };
   // A second copy (page refreshed during "Save all documents", or opened twice): nothing is stored or counted again.
   if (filing?.doc) return { ok: true, sha256: filing.doc, bytes: bytes.length, filingNumber, linked: true, alreadySaved: true };
