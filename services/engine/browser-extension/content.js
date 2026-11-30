@@ -492,7 +492,7 @@
 
   // ---- the filings list is paginated (200 rows per page)
   /** Pause between two documents of "Save all documents". */
-  const DOC_PAUSE_MS = [1500, 3000];
+  const DOC_PAUSE_MS = [500, 1200];
   /** Document uploads still on their way to the engine. */
   const uploads = new Set();
   /** At most this many uploads at once: more only share the same uplink and time out (HTTP 408). */
