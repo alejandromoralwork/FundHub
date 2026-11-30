@@ -172,6 +172,24 @@ service_provider   Provider group                                ← the service
 - EMT (issuers, mostly foreign);
 - CRD (third-country institutions operating cross-border).
 
+## CSSF register replica (licences and movements)
+
+A full copy of the CSSF eDesk register, kept up to date and with its history. Console: **Company intelligence → CSSF register** (`/engine/cssf`), with a CSV export of each view.
+
+- **How it stays current.**
+  - `cssf_census` lists every entity type each day at 10:30, with exact totals.
+  - An entity no longer listed under its type is marked `gone`. Leaving a type's list means losing that licence or status (each CSSF entity type is a licence, e.g. `AIFM_AUT`, `SPP`, `B`).
+  - `cssf_fetch` re-reads each entity's details every 7 days.
+  - Licence lines that disappear are closed (`end_date`), never deleted.
+- **Views** (migration `0009`, read-only over existing tables):
+  - `mart.cssf_register`: one row per CSSF entity, with type, active flag, CSSF dates, LEI, the linked company and its RCS number / `registry_status`, current licence lines and compartment count, and `left_at`.
+  - `mart.cssf_licences`: every line (authorised activities `ACT_`, other statuses `OST_`, services, payment / crypto services, compartments), current and ended.
+  - `mart.cssf_movements`: events from `core.changes`, named `entered`, `left`, `licence_gained`, `licence_lost`, `deactivated`, `reactivated`, `type_changed`, `end_date_set`, `renamed`, `moved`, and `compartment_added` / `compartment_closed`.
+- **Baseline.**
+  - The first full copy (2026-11-21 → 2026-11-27) is the static baseline.
+  - `ops.settings` key `cssf_baseline` (`until`) sets its end. Events before it are flagged `baseline = true` and hidden by default, so the movements list shows only real changes.
+- Some types have no licence lines at the CSSF (banks `B`, funds): for those, the type itself is the licence.
+
 ## Service mandates and fund lifecycle
 
 **Mandates** (`core.mandates`, evidence in `core.mandate_evidence`, roles in `ops.mandate_roles`) record who serves each fund and sub-fund (ManCo / AIFM, depositary, central administration, auditor…), as **episodes with real dates**:

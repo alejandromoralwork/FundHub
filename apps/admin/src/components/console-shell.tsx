@@ -144,6 +144,7 @@ const RESOURCES = [
   { name: "engine", meta: { label: "Company intelligence", icon: <ApartmentOutlined /> } },
   { name: "engine-overview", list: "/engine", meta: { label: "Pipeline", parent: "engine" } },
   { name: "engine-companies", list: "/engine/companies", meta: { label: "Companies", parent: "engine" } },
+  { name: "engine-cssf", list: "/engine/cssf", meta: { label: "CSSF register", parent: "engine" } },
   { name: "engine-groups", list: "/engine/groups", meta: { label: "Groups", parent: "engine" } },
   { name: "engine-review", list: "/engine/review", meta: { label: "Review", parent: "engine" } },
   { name: "engine-sources", list: "/engine/sources", meta: { label: "Sources", parent: "engine" } },

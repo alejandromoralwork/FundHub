@@ -591,3 +591,83 @@ export async function searchGroups(q: string) {
       .limit(20),
   );
 }
+
+// ------------------------------------------------------------------ CSSF register replica
+
+/** Kind: type alias. Filters of the CSSF register page (all in the URL). */
+export type CssfFilters = { tab?: string; q?: string; type?: string; state?: string; movement?: string; baseline?: string; page?: string };
+
+/** Kind: constant. Movements of mart.cssf_movements, in display order. */
+export const CSSF_MOVEMENTS = ["entered", "left", "licence_gained", "licence_lost", "deactivated", "reactivated", "type_changed", "end_date_set", "renamed", "moved", "compartment_added", "compartment_closed", "other_change"] as const;
+
+/** Kind: function. SQL search condition on name / CSSF code / LEI / RCS number (columns of the mart views). */
+const cssfSearch = (q: string | undefined, withLei: boolean): SQL | null => {
+  if (!q?.trim()) return null;
+  const term = `%${q.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  return withLei ? sql`(name ilike ${term} or cssf_code ilike ${term} or lei ilike ${term} or rcs_number ilike ${term})` : sql`(name ilike ${term} or cssf_code ilike ${term})`;
+};
+
+/** Kind: async function. The rows of the register or movements tab with the page's filters (shared by page and CSV). */
+async function cssfRows(f: CssfFilters, limit: number, offset: number) {
+  const tab = f.tab === "movements" ? "movements" : "register";
+  const type = f.type && /^[A-Z0-9_]{1,40}$/.test(f.type) ? f.type : null;
+  const where = (conds: (SQL | null)[]) => {
+    const xs = conds.filter((c): c is SQL => !!c);
+    return xs.length ? sql`where ${sql.join(xs, sql` and `)}` : sql``;
+  };
+  if (tab === "register") {
+    const w = where([
+      cssfSearch(f.q, true),
+      type ? sql`entity_type = ${type}` : null,
+      f.state === "active" ? sql`active` : f.state === "inactive" ? sql`listed and not active` : f.state === "gone" ? sql`not listed` : null,
+    ]);
+    const [r, c] = await Promise.all([
+      engineDb.execute<Record<string, unknown>>(sql`select cssf_id, cssf_code, name, entity_type, entity_type_label, listed, active, valid_from, valid_to, authorised_on, lei, address, country,
+                                  company_id, rcs_number, registry_status, coalesce(licences, '{}') as licences, compartments, first_seen_at, left_at
+                           from mart.cssf_register ${w} order by name limit ${limit} offset ${offset}`),
+      engineDb.execute<{ n: number }>(sql`select count(*)::int as n from mart.cssf_register ${w}`),
+    ]);
+    return { tab, rows: r.rows, total: c.rows[0].n };
+  }
+  const w = where([
+    cssfSearch(f.q, false),
+    type ? sql`entity_type = ${type}` : null,
+    f.movement && (CSSF_MOVEMENTS as readonly string[]).includes(f.movement) ? sql`movement = ${f.movement}` : sql`movement not in ('compartment_added', 'compartment_closed', 'other_change')`,
+    f.baseline === "yes" ? null : sql`not baseline`,
+  ]);
+  const [r, c] = await Promise.all([
+    engineDb.execute<Record<string, unknown>>(sql`select id, detected_at, baseline, movement, cssf_id, cssf_code, name, entity_type, company_id, attribute, licence, old_value, new_value
+                         from mart.cssf_movements ${w} order by detected_at desc, id desc limit ${limit} offset ${offset}`),
+    engineDb.execute<{ n: number }>(sql`select count(*)::int as n from mart.cssf_movements ${w}`),
+  ]);
+  return { tab, rows: r.rows, total: c.rows[0].n };
+}
+
+/** Kind: async function. CSV export rows (up to 100 000) of the CSSF register page's current view. */
+export async function cssfExport(f: CssfFilters) {
+  return plain((await cssfRows(f, 100_000, 0)).rows);
+}
+
+/**
+ * Kind: async function. The CSSF register page: per-type summary (listed today, entered / left since the
+ * baseline) and the current tab's rows: the register (one row per CSSF entity) or the movements.
+ */
+export async function cssfPage(f: CssfFilters) {
+  const pageSize = 50;
+  const page = Math.max(1, Number(f.page) || 1);
+  const [{ tab, rows, total }, baseline, summary, lastCensus] = await Promise.all([
+    cssfRows(f, pageSize, (page - 1) * pageSize),
+    engineDb.execute<{ until: string | null; note: string | null }>(sql`select value->>'until' as until, value->>'note' as note from ops.settings where key = 'cssf_baseline'`),
+    engineDb.execute<{ type: string; label: string | null; listed: number; active: number; gone: number; entered: number; left: number; licence_changes: number }>(sql`
+      with m as (select entity_type, movement from mart.cssf_movements where not baseline)
+      select r.entity_type as type, max(r.entity_type_label) as label,
+             count(*) filter (where r.listed)::int as listed, count(*) filter (where r.active)::int as active,
+             count(*) filter (where not r.listed)::int as gone,
+             (select count(*) from m where m.entity_type = r.entity_type and m.movement = 'entered')::int as entered,
+             (select count(*) from m where m.entity_type = r.entity_type and m.movement = 'left')::int as left,
+             (select count(*) from m where m.entity_type = r.entity_type and m.movement in ('licence_gained', 'licence_lost', 'deactivated', 'reactivated', 'type_changed'))::int as licence_changes
+      from mart.cssf_register r group by r.entity_type order by listed desc`),
+    engineDb.execute<{ day: string | null }>(sql`select to_char(max(taken_on), 'YYYY-MM-DD') as day from ops.census_snapshots where source = 'cssf' and seen > 0`),
+  ]);
+  return plain({ tab, rows, total, page, pageSize, baseline: baseline.rows[0] ?? null, summary: summary.rows, lastCensus: lastCensus.rows[0]?.day ?? null });
+}
