@@ -65,7 +65,7 @@ chrome.storage.local.get(DEFAULTS, (v) => {
   $("enabled").checked = v.enabled;
   $("autoDocs").checked = v.autoDocs;
   $("keepLocalCopy").checked = v.keepLocalCopy;
-  const PRESETS = ["sp", "am", "cssf"];
+  const PRESETS = ["sp", "am", "cssf", "docs"];
   $("filter").value = PRESETS.includes(v.filter) ? v.filter : "";
   if (v.filter && !PRESETS.includes(v.filter)) $("search").value = v.filter;
   syncLinks();

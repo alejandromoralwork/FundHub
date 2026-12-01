@@ -262,10 +262,28 @@ export type QueueItem = { rcs: string; name: string; kind: string; serviceProvid
  * Kind: async function. The next companies to open, with what we already know about them (from GLEIF / CSSF).
  * @param skip    RCS numbers skipped in this receiver session.
  * @param n       how many.
- * @param filter  optional: "sp" (service providers), "am" (asset managers), "cssf" (CSSF entities), or text to match in the name / number.
+ * @param filter  optional: "sp" (service providers), "am" (asset managers), "cssf" (CSSF entities), "docs" (saved companies
+ *                still missing kept documents), or text to match in the name / number.
  */
 export async function nextCompanies(skip: Set<string>, n = 10, filter = ""): Promise<QueueItem[]> {
   const f = filter.trim();
+  // "docs": companies already saved whose kept documents are not all saved yet (a run stopped, uploads failed…).
+  // Opening them again saves the page (unchanged) and then only the missing documents. Most missing first.
+  if (f === "docs") {
+    const rows = (
+      await db.execute<{ rcs: string; name: string; kind: string; sp: boolean; category: string | null; status: string }>(sql`
+        select s.external_id as rcs, e.canonical_name as name, e.company_kind as kind, e.is_service_provider as sp, e.status,
+               (select label from core.activity_categories c where c.id = e.activity_category_id) as category
+        from staging.source_records s join core.companies e on e.id = s.company_id
+        join clean.filings f on f.source_record_id = s.id
+        where s.source = 'rcs' and s.state = 'found' and ${documentScopeSql("e")}
+          and f.has_documents and f.document_sha256 is null and ${filingDocumentSql("f")}
+        group by s.external_id, e.id
+        order by count(*) desc, s.external_id
+        limit ${n + skip.size}`)
+    ).rows;
+    return rows.filter((r) => !skip.has(r.rcs)).slice(0, n).map((r) => ({ rcs: r.rcs, name: r.name, kind: r.kind, serviceProvider: r.sp, category: r.category, status: r.status }));
+  }
   const where =
     f === "sp" ? sql`and e.is_service_provider` : f === "am" ? sql`and e.company_kind = 'asset_manager'` : f === "cssf" ? sql`and ${cssfLinkedSql("e")}` : f ? sql`and (e.canonical_name ilike ${"%" + f + "%"} or i.value ilike ${f + "%"})` : sql``;
   const rows = (
