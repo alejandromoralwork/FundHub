@@ -48,8 +48,41 @@
   /** LBR's access-limit (quota) page: the only thing that stops a run for good. */
   const LIMIT_RE = /access limitation/i;
   const limitOnScreen = () => LIMIT_RE.test(text()) || /AccessLimitation/i.test(location.href);
-  /** How long LBR's certificate check may stay on screen before we give up (it normally lasts ~1 s). */
-  const CHECK_MAX_MS = 60_000;
+  /**
+   * How long LBR's certificate check may stay on screen before the page is reloaded (it normally lasts ~1 s;
+   * when it hangs, a reload is what clears it).
+   */
+  const CHECK_MAX_MS = 25_000;
+  /** Page reloads allowed per company (within 15 min) to get past a hung check / a document that never comes. */
+  const RELOAD_MAX = 3;
+  /**
+   * Reloads the page to unstick LBR (hung certificate check, document that never arrives, page that never loads).
+   * The run continues by itself after the reload: "Save all documents" resumes (bulkResume) and the autopilot
+   * re-arms on the new page. @returns false when this company already used its RELOAD_MAX reloads.
+   */
+  async function recoverByReload(why) {
+    const key = rcsOfPage() || location.pathname;
+    const { reloads } = await chrome.storage.local.get({ reloads: null });
+    const prev = reloads && reloads.key === key && Date.now() - reloads.at < 15 * 60_000 ? reloads.n : 0;
+    if (prev >= RELOAD_MAX) return false;
+    await chrome.storage.local.set({ reloads: { key, n: prev + 1, at: Date.now() } });
+    ui.note = `↻ ${why} — reloading the page (${prev + 1}/${RELOAD_MAX}), the run continues by itself…`;
+    render();
+    await sleep(1000);
+    location.reload();
+    await sleep(60_000); // the page is going away
+    return true;
+  }
+  /**
+   * Waits for LBR's certificate check to clear; reloads the page when it hangs.
+   * @returns true when clear; false on the access limit or when reloads are used up (the caller stops).
+   */
+  async function passCheck() {
+    if (!checkOnScreen()) return true;
+    if (await waitCheckClears()) return true;
+    if (limitOnScreen()) return false;
+    return recoverByReload("LBR's certificate check is stuck");
+  }
   /**
    * LBR verifies the LuxTrust certificate with a short "Verifying…" screen. Waits until it is gone.
    * @returns true when the check is gone; false on an access limit, or when the check lasts over CHECK_MAX_MS.
@@ -311,8 +344,11 @@
    * (used before "Save all documents", so the company's filings are known).
    * @returns the receiver's answer, or null when nothing was sent.
    */
+  /** What makes a page state "new" (saved once per state). */
+  const pageKey = (t = text()) => location.href + "|" + t.length + "|" + ((t.match(FILING_RE) || [])[0] || "");
   async function maybeCapture(force = false) {
-    if (!settings.enabled || capturing) return null;
+    // Never during "Save all documents": saving walks the filings pages and LBR redraws the table under the clicks.
+    if (!settings.enabled || capturing || (bulk && !force)) return null;
     const kind = pageKind();
     if (!kind) return null;
     const t = text();
@@ -345,7 +381,7 @@
       return null;
     }
     if (ui.note.startsWith('Open the "List of filings"')) ui.note = "";
-    const key = location.href + "|" + t.length + "|" + ((t.match(FILING_RE) || [])[0] || "");
+    const key = pageKey(t);
     if (key === lastKey && !force) return null;
     lastKey = key;
     capturing = true;
@@ -493,6 +529,8 @@
   // ---- the filings list is paginated (200 rows per page)
   /** Pause between two documents of "Save all documents". */
   const DOC_PAUSE_MS = [500, 1200];
+  /** How long to wait for a clicked document before checking what went wrong (LBR's check can come late). */
+  const DOC_WAIT_MS = 30_000;
   /** Document uploads still on their way to the engine. */
   const uploads = new Set();
   /** At most this many uploads at once: more only share the same uplink and time out (HTTP 408). */
@@ -583,19 +621,26 @@
     let misses = 0;
     let outcome = "done";
     render();
+    // A page save already walking the filings pages? Let it finish first (it moves the table).
+    while (capturing) await sleep(300);
     // The rows live on several pages of 200: start on page 1, then move page by page.
     if (filingPageCount() > 1) await gotoFirstFilingsPage();
     pages: for (;;) {
-      for (const { filing, row } of filingRows().filter((x) => todo.has(x.filing))) {
+      for (;;) {
         if (bulk.stop) break pages;
+        // Re-read the table before every click: LBR redraws rows, so a row element kept from before could show
+        // another filing by now (that is how older documents got opened).
+        const next = filingRows().find((x) => todo.has(x.filing));
+        if (!next) break;
+        const { filing, row } = next;
         todo.delete(filing);
         // Saved meanwhile (opened by hand, or a late arrival)? Never request it twice.
         if (savedFilings.has(filing)) {
           bulk.done++;
           continue;
         }
-        if (checkOnScreen() && !(await waitCheckClears())) {
-          ui.note = limitOnScreen() ? "LBR shows its access limit — stopped. Continue later with the same button." : "LBR's check did not finish within a minute — stopped. Continue later with the same button.";
+        if (!(await passCheck())) {
+          ui.note = limitOnScreen() ? "LBR shows its access limit — stopped. Continue later with the same button." : "LBR's check stayed stuck, even after reloading — stopped. Continue later with the same button.";
           outcome = "blocked";
           break pages;
         }
@@ -604,21 +649,40 @@
           bulk.done++;
           continue;
         }
+        // Back-pressure: wait while the uplink is busy, instead of piling up uploads that then time out.
+        while (uploads.size >= MAX_UPLOADS) await Promise.race([...uploads]);
+        if (!row.isConnected || (row.querySelector("td")?.textContent || "").trim() !== filing) {
+          todo.add(filing); // the table changed while waiting: pick the row again
+          continue;
+        }
         const got = new Promise((resolve) => {
           bulk.waitingFor = filing;
           bulk.resolve = resolve;
-          setTimeout(() => resolve(false), 20_000);
+          setTimeout(() => resolve(false), DOC_WAIT_MS);
         });
-        // Back-pressure: wait while the uplink is busy, instead of piling up uploads that then time out.
-        while (uploads.size >= MAX_UPLOADS) await Promise.race([...uploads]);
         lastClick = { filing, at: Date.now() };
         clickElement(ctl);
         const ok = await got; // resolves when the PDF reaches the page; its upload continues in the background
         if (!bulk) break pages;
-        bulk.done++;
-        misses = ok ? 0 : misses + 1;
-        if (misses >= 2) {
-          ui.note = "No document arrived for 2 filings in a row — open one document by hand so the flow can be checked. Stopped.";
+        if (ok) {
+          bulk.done++;
+          misses = 0;
+        } else {
+          // Nothing came: LBR's check may have shown up late (or hung), or the page is stuck.
+          misses++;
+          if (checkOnScreen() && !(await passCheck())) {
+            ui.note = limitOnScreen() ? "LBR shows its access limit — stopped. Continue later with the same button." : "LBR's check stayed stuck, even after reloading — stopped. Continue later with the same button.";
+            outcome = "blocked";
+            break pages;
+          }
+          if (misses === 1) {
+            todo.add(filing); // try this document once more
+            continue;
+          }
+          // Still nothing: reload the page; the run resumes after it (bulkResume), skipping what is saved.
+          await Promise.allSettled([...uploads]);
+          if (await recoverByReload("no document arrived")) return "reloading";
+          ui.note = "No document arrived, even after reloading the page — open one document by hand so the flow can be checked. Stopped.";
           outcome = "error";
           break pages;
         }
@@ -629,6 +693,9 @@
     }
     // Wait for the uploads still on their way to the engine before counting.
     await Promise.allSettled([...uploads]);
+    // Back to page 1 and mark that state as seen: moving pages is not a change worth saving again.
+    if (filingPageCount() > 1) await gotoFirstFilingsPage();
+    lastKey = pageKey();
     if (outcome === "done" && todo.size && !bulk.stop) ui.note = `${todo.size} documents were not found on the filings pages (list changed?). Save the page again, then retry.`;
     const finished = bulk && !bulk.stop && bulk.done >= bulk.total;
     if (bulk && bulk.userStop) outcome = "stopped";
@@ -650,12 +717,13 @@
 
   // ---------------------------------------------------------------- 3. autopilot (optional)
   // Start → on each company page: wait for the auto-save, "Save all documents" (kept types, if in scope),
-  // pause, then open the next company of the work list. It stops by itself on LBR's check or access limit
-  // (never touches them; LBR dropped the captcha for certificate login, the access-limit page remains), after AUTOPILOT_MAX companies, after 3 failures in a row, or when the list is empty.
+  // pause, then open the next company of the work list. A hung certificate check, a document that never comes or a
+  // page that never loads gets a page reload (RELOAD_MAX per company) and the run continues. It stops on LBR's
+  // access limit, after AUTOPILOT_MAX companies, after 3 failures in a row, or when the list is empty.
   // State lives in chrome.storage.local (settings.autopilot), so it survives the page loads it causes.
   const AUTOPILOT_MAX = 100; // companies per run
   const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
-  const AUTOPILOT_PAGE_TIMEOUT_MS = 90_000; // a company page that never becomes savable counts as a failure
+  const AUTOPILOT_PAGE_TIMEOUT_MS = 60_000; // a company page that never becomes savable is reloaded, then counts as a failure
   let apTimer = null;
   let apTick = null;
   let apNextAt = 0;
@@ -705,7 +773,9 @@
     apWatchdog = setTimeout(async () => {
       if (!autopilotOn() || apBusy || bulk || apNextAt) return;
       if (limitOnScreen()) return autopilotStop("LBR shows its access limit (quota). Wait a while, then press Start again.");
-      if (checkOnScreen()) return autopilotStop("LBR's certificate check has not finished for 90 s. Reload the page; press Start again.");
+      // Hung check, or a page that never finished loading: a reload usually fixes it (the run continues after it).
+      if (await recoverByReload(checkOnScreen() ? "LBR's certificate check is stuck" : "the page did not finish loading")) return;
+      if (checkOnScreen()) return autopilotStop("LBR's certificate check stayed stuck, even after reloading the page. Press Start again later.");
       await autopilotFailed(rcsOfPage(), "page did not become savable");
     }, AUTOPILOT_PAGE_TIMEOUT_MS);
   }
@@ -724,13 +794,13 @@
     apBusy = true;
     clearTimeout(apWatchdog);
     try {
-      if (checkOnScreen() && !(await waitCheckClears()))
-        return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check did not finish within a minute.");
+      if (!(await passCheck()))
+        return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check stayed stuck, even after reloading the page.");
       if (!r || !r.ok) return autopilotFailed(rcsOfPage(), (r && r.error) || "not saved");
       let outcome = "nothing";
       if (ui.company && ui.company.docs_wanted !== false && ui.company.with_docs > ui.company.docs_saved) outcome = await saveAllDocuments();
-      if (!autopilotOn()) return; // stopped meanwhile
-      if (outcome === "blocked") return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check did not finish within a minute.");
+      if (!autopilotOn() || outcome === "reloading") return; // stopped meanwhile / the page reloads and continues
+      if (outcome === "blocked") return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check stayed stuck, even after reloading the page.");
       if (outcome === "error") return autopilotFailed(rcsOfPage(), "documents did not arrive");
       const count = ((settings.autopilot && settings.autopilot.count) || 0) + 1;
       await apSave({ count, fails: 0 });
