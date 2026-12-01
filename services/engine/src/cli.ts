@@ -10,6 +10,7 @@
  *   engine round:start --kind initial|update [--scope sp|am|cssf] [--skip-days n]   start a capture round
  *   engine round:status | round:list | round:close | round:reset-skipped       capture rounds (register)
  *   engine sweep:plan | sweep:status | sweep:reset-skipped        LBR search sweep (word searches YOU run)
+ *   engine companies:split-conflicts [--apply]  split companies holding records of different legal entities
  *   engine docs:purge-unwanted [--apply]   remove saved PDFs of filing types no longer kept (dry run without --apply)
  *   engine rcs:import-captures [--dir d]   re-import saved captures (after a parser update)
  *   engine rcs:session [B… …] [--limit n] [--cap n] [--check-wait min]   collect RCS pages with you at the screen
@@ -56,6 +57,7 @@ import { RcsBrowser } from "./sources/rcs/browser";
 import { config } from "./config";
 import { makeBlobStore } from "./storage";
 import { purgeUnwantedDocuments } from "./pipeline/documents";
+import { splitCompartments, splitConflicts } from "./pipeline/split";
 import { runRcsSession } from "./rcs-session";
 import { importCaptures, startCaptureServer } from "./capture-server";
 
@@ -281,6 +283,14 @@ async function main(): Promise<number> {
       // Receives LBR pages you open in your own Chrome (snippets/lbr-save-to-fundhub.js). See src/capture-server.ts.
       await startCaptureServer();
       return -1;
+    case "companies:split-conflicts": {
+      // Companies that hold records of different legal entities (wrong name + postcode merges): split them.
+      const out = await splitConflicts({ apply: !!flags.apply, limit: flags.limit ? Number(flags.limit) : undefined });
+      console.log(JSON.stringify(out, null, 2));
+      console.log("compartments:", JSON.stringify(await splitCompartments({ apply: !!flags.apply })));
+      if (!out.applied && out.companies) console.log(`Dry run: ${out.companies} companies would be split into ${out.newCompanies} new ones. Re-run with --apply, then run build_groups.`);
+      return 0;
+    }
     case "docs:purge-unwanted": {
       const out = await purgeUnwantedDocuments(makeBlobStore(config().storage), { apply: !!flags.apply });
       console.log(JSON.stringify({ ...out, mb: Math.round(out.bytes / 1e5) / 10 }, null, 2));

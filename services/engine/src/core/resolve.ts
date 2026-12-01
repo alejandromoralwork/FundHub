@@ -20,9 +20,17 @@ import type { ParsedRecord } from "./types";
 /** Kind: constant. Identifier schemes strong enough to link or merge on, in trust order. */
 export const STRONG_SCHEMES: IdScheme[] = ["rcs", "lei", "cssf_code", "cssf_id", "fundhub_provider"];
 
+/**
+ * Kind: constant. Identifiers a legal entity has only ONE of: a company holding another value of one of these is a
+ * different entity, whatever its name. (Not cssf_id / cssf_code: the CSSF gives one company an id per licence type.)
+ */
+export const EXCLUSIVE_SCHEMES: IdScheme[] = ["rcs", "lei", "cssf_compartment"];
+
 /** Kind: interface. Database operations the resolver needs. */
 export interface ResolverStore {
   findByIdentifier(scheme: IdScheme, value: string): Promise<string | null>;
+  /** The company's identifiers of the given schemes (to refuse a name match that contradicts them). */
+  identifiersOf(companyId: string, schemes: IdScheme[]): Promise<{ scheme: IdScheme; value: string }[]>;
   /** Entities with this normalized name, with their registered postcode. */
   findByName(normalizedName: string): Promise<{ companyId: string; postcode: string | null }[]>;
   createCompany(seed: { canonicalName: string; normalizedName: string }): Promise<string>;
@@ -45,6 +53,14 @@ export type Resolution = { companyId: string; created: boolean; method: MatchMet
  *   When absent, `rec.targetCompanyId` (the company a website crawl / news search was run for) is used.
  * @returns `Promise<Resolution>`.
  */
+/** Kind: async function. Does the company hold an exclusive identifier (LEI, RCS no., compartment) that differs from the record's? */
+export async function contradicts(store: ResolverStore, companyId: string, rec: Pick<ParsedRecord, "identifiers">): Promise<boolean> {
+  const mine = rec.identifiers.filter((i) => EXCLUSIVE_SCHEMES.includes(i.scheme));
+  if (!mine.length) return false;
+  const theirs = await store.identifiersOf(companyId, [...new Set(mine.map((i) => i.scheme))]);
+  return mine.some((i) => theirs.some((t) => t.scheme === i.scheme && t.value !== i.value));
+}
+
 export async function resolveRecord(rec: ParsedRecord, store: ResolverStore, linkedCompanyId: string | null = null): Promise<Resolution> {
   let linkedEntityId = linkedCompanyId;
   if (!linkedEntityId && rec.targetCompanyId && (await store.exists(rec.targetCompanyId))) linkedEntityId = rec.targetCompanyId;
@@ -84,7 +100,7 @@ export async function resolveRecord(rec: ParsedRecord, store: ResolverStore, lin
   // 3. A verified website domain (only websites confirmed by their legal notice are stored as identifiers).
   for (const d of rec.identifiers.filter((i) => i.scheme === "domain")) {
     const companyId = await store.findByIdentifier("domain", d.value);
-    if (companyId) {
+    if (companyId && !(await contradicts(store, companyId, rec))) {
       await store.addIdentifiers(companyId, rec.identifiers, rec.source);
       await store.addCandidate(companyId, "domain_exact", 0.9, "auto");
       return { companyId, created: false, method: "domain_exact", merged: [] };
@@ -96,7 +112,10 @@ export async function resolveRecord(rec: ParsedRecord, store: ResolverStore, lin
   const normalizedName = normalizeName(name);
   const postcode = (rec.facts.address as { postcode?: string | null } | null | undefined)?.postcode ?? null;
   const sameName = normalizedName.length >= 3 ? await store.findByName(normalizedName) : [];
-  const samePlace = postcode ? sameName.filter((c) => c.postcode === postcode) : [];
+  // Never on a company whose LEI / RCS number / compartment differs from the record's: generic names ("EURO BOND",
+  // "Global Equity") are shared by many sub-funds at the same administrator's address.
+  const samePlace: typeof sameName = [];
+  if (postcode) for (const c of sameName) if (c.postcode === postcode && !(await contradicts(store, c.companyId, rec))) samePlace.push(c);
 
   if (samePlace.length === 1) {
     const companyId = samePlace[0].companyId;

@@ -162,7 +162,8 @@ export type GroupLayer = (typeof GROUP_LAYERS)[number];
  * standalone fund with its sub-funds, feeders and vehicles). Service-provider layer: `provider_group` (a provider
  * network / brand and its Luxembourg entities).
  */
-export const GROUP_KINDS = ["corporate_group", "fund_platform", "fund_structure", "provider_group"] as const;
+/** `manager_group` = an asset manager (sponsor) and everything it runs: ManCo / AIFM, GPs, funds, sub-funds, SPVs (staff-made). */
+export const GROUP_KINDS = ["corporate_group", "manager_group", "fund_platform", "fund_structure", "provider_group"] as const;
 export type GroupKind = (typeof GROUP_KINDS)[number];
 
 /** Kind: constant. A member's role inside its group. `head` = the company the group is anchored on. */
@@ -208,6 +209,7 @@ export const CHANGE_KINDS = [
   "news_mention",
   "conflict_detected",
   "companies_merged",
+  "company_split",
   "mandate_started",
   "mandate_ended",
   "mandate_switched",

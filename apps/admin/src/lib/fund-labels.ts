@@ -51,7 +51,8 @@ export const LAYER_LABEL: Record<GroupLayer, string> = { corporate: "Corporate g
 
 export const GROUP_KIND_LABEL: Record<GroupKind, string> = {
   corporate_group: "Corporate group",
-  fund_platform: "Fund platform (manager)",
+  manager_group: "Asset manager group",
+  fund_platform: "Fund platform (ManCo)",
   fund_structure: "Fund structure",
   provider_group: "Provider group",
 };

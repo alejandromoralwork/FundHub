@@ -578,6 +578,109 @@ export async function removeGroupMember(groupId: number, companyId: string): Pro
   }
 }
 
+const membersInput = z.object({ companyIds: z.array(z.uuid()).min(1).max(500), role: z.enum(GROUP_ROLES), evidence: z.string().trim().max(500).nullish() });
+
+/** Kind: server action. Adds several companies to a group at once (staff memberships). */
+export async function addGroupMembers(groupId: number, input: unknown): Promise<ActionResult> {
+  const staff = await requireStaff(CAN.engineEdit);
+  const m = membersInput.safeParse(input);
+  if (!m.success) return { error: `${m.error.issues[0]?.path.join(".")}: ${m.error.issues[0]?.message}` };
+  try {
+    await engineDb.transaction(async (tx) => {
+      await withActor(tx, actorOf(staff));
+      for (const companyId of m.data.companyIds)
+        await tx
+          .insert(companyGroupMembers)
+          .values({ groupId, companyId, role: m.data.role, source: "manual", evidence: m.data.evidence ?? `added by ${staff.email}` })
+          .onConflictDoUpdate({ target: [companyGroupMembers.groupId, companyGroupMembers.companyId], set: { role: m.data.role, source: "manual", confidence: 1, validTo: null, evidence: m.data.evidence ?? `set by ${staff.email}` } });
+    });
+    await recount(groupId);
+    await audit(staff, "update", "engine-group", groupId, { add: m.data });
+    revalidatePath(`/engine/groups/${groupId}`);
+    return { ok: `${m.data.companyIds.length} compan${m.data.companyIds.length === 1 ? "y" : "ies"} added` };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+const bulkInput = z.object({
+  op: z.enum(["remove", "confirm", "role", "move"]),
+  companyIds: z.array(z.uuid()).min(1).max(2000),
+  role: z.enum(GROUP_ROLES).nullish(),
+  targetGroupId: z.number().int().positive().nullish(),
+});
+
+/**
+ * Kind: server action. Acts on several members of a group:
+ *   remove  — end them (kept as "manual", so the builder does not put them back);
+ *   confirm — make generated links staff links (the builder no longer changes or ends them);
+ *   role    — change their role (staff link);
+ *   move    — move them to another group with the same role (ended here, staff link there).
+ */
+export async function groupMembersBulk(groupId: number, input: unknown): Promise<ActionResult> {
+  const staff = await requireStaff(CAN.engineEdit);
+  const b = bulkInput.safeParse(input);
+  if (!b.success) return { error: `${b.error.issues[0]?.path.join(".")}: ${b.error.issues[0]?.message}` };
+  const { op, companyIds, role, targetGroupId } = b.data;
+  if (op === "role" && !role) return { error: "Choose a role" };
+  if (op === "move" && (!targetGroupId || targetGroupId === groupId)) return { error: "Choose another group" };
+  const now = new Date();
+  const these = and(eq(companyGroupMembers.groupId, groupId), inArray(companyGroupMembers.companyId, companyIds), sql`${companyGroupMembers.validTo} is null`);
+  try {
+    const n = await engineDb.transaction(async (tx) => {
+      await withActor(tx, actorOf(staff));
+      if (op === "remove") return (await tx.update(companyGroupMembers).set({ validTo: now, source: "manual", evidence: `removed by ${staff.email}` }).where(these).returning({ id: companyGroupMembers.id })).length;
+      if (op === "confirm") return (await tx.update(companyGroupMembers).set({ source: "manual", confidence: 1, evidence: sql`coalesce(${companyGroupMembers.evidence}, '') || ' · confirmed by ' || ${staff.email}` }).where(these).returning({ id: companyGroupMembers.id })).length;
+      if (op === "role") return (await tx.update(companyGroupMembers).set({ role: role!, source: "manual", confidence: 1 }).where(these).returning({ id: companyGroupMembers.id })).length;
+      const moving = await tx.update(companyGroupMembers).set({ validTo: now, source: "manual", evidence: `moved to group ${targetGroupId} by ${staff.email}` }).where(these).returning({ companyId: companyGroupMembers.companyId, role: companyGroupMembers.role });
+      for (const m of moving)
+        await tx
+          .insert(companyGroupMembers)
+          .values({ groupId: targetGroupId!, companyId: m.companyId, role: m.role, source: "manual", evidence: `moved from group ${groupId} by ${staff.email}` })
+          .onConflictDoUpdate({ target: [companyGroupMembers.groupId, companyGroupMembers.companyId], set: { role: m.role, source: "manual", confidence: 1, validTo: null, evidence: `moved from group ${groupId} by ${staff.email}` } });
+      return moving.length;
+    });
+    await recount(groupId);
+    if (op === "move") await recount(targetGroupId!);
+    await audit(staff, "update", "engine-group", groupId, { bulk: b.data, count: n });
+    revalidatePath(`/engine/groups/${groupId}`);
+    revalidatePath("/engine/groups/review");
+    if (op === "move") revalidatePath(`/engine/groups/${targetGroupId}`);
+    const what = { remove: "removed", confirm: "confirmed (kept by future rebuilds)", role: "updated", move: "moved" }[op];
+    return { ok: `${n} member${n === 1 ? "" : "s"} ${what}` };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+/**
+ * Kind: server action. Merges a group into another: every current member moves there (same role, staff link),
+ * sub-groups move under it, and this group is deleted when it is a staff group (a generated one is left empty;
+ * its ended memberships keep the builder from refilling it).
+ */
+export async function mergeGroupInto(groupId: number, targetGroupId: number): Promise<ActionResult> {
+  const staff = await requireStaff(CAN.engineEdit);
+  if (!Number.isInteger(targetGroupId) || targetGroupId === groupId) return { error: "Choose another group" };
+  if (await wouldLoop(groupId, targetGroupId)) return { error: "Cannot merge a group into its own sub-group." };
+  const [g] = await engineDb.select({ source: companyGroups.source, name: companyGroups.name }).from(companyGroups).where(eq(companyGroups.id, groupId));
+  if (!g) return { error: "Group not found" };
+  const current = await engineDb.select({ companyId: companyGroupMembers.companyId }).from(companyGroupMembers).where(and(eq(companyGroupMembers.groupId, groupId), sql`${companyGroupMembers.validTo} is null`));
+  if (current.length) {
+    const r = await groupMembersBulk(groupId, { op: "move", companyIds: current.map((c) => c.companyId), targetGroupId });
+    if (r.error) return r;
+  }
+  await engineDb.transaction(async (tx) => {
+    await withActor(tx, actorOf(staff));
+    await tx.update(companyGroups).set({ parentGroupId: targetGroupId }).where(eq(companyGroups.parentGroupId, groupId));
+    if (g.source === "manual") await tx.delete(companyGroups).where(eq(companyGroups.id, groupId));
+  });
+  await recount(targetGroupId);
+  await audit(staff, "merge", "engine-group", groupId, { into: targetGroupId, members: current.length });
+  revalidatePath("/engine/groups");
+  revalidatePath(`/engine/groups/${targetGroupId}`);
+  return { ok: `${current.length} members moved into the other group${g.source === "manual" ? "; this group was deleted" : ""}` };
+}
+
 /** Kind: server action. Company picker: companies whose name, RCS number or LEI matches. */
 export async function findCompanies(q: string) {
   await requireStaff(CAN.engine);

@@ -76,11 +76,29 @@ export function stem(name: string): string {
   return s.replace(/\s/g, "").length >= 4 ? s : "";
 }
 
+/** Kind: constant. Fund-generation tokens: Roman numerals and short numbers ("Fund II", "GP 3", "Fund 2021"). */
+const GENERATION = /^(?:i{1,3}|iv|vi{0,3}|ix|xi{0,3}|xiv|xv|\d{1,4})$/;
+/** Kind: function. The generation tokens of a name, sorted ("Blue Ocean Fund II GP" → "ii"; none → ""). */
+export function generationOf(name: string): string {
+  return [...new Set(plain(name).split(" ").filter((w) => GENERATION.test(w)))].sort().join(" ");
+}
+/**
+ * Kind: function. May this GP be the general partner of this fund, by generation? Same tokens; or the GP has none
+ * (one GP serving several vintages). A numbered GP never matches an unnumbered or differently numbered fund
+ * ("Core Infrastructure GP II" ≠ "Core Infrastructure Fund IV", "BNP Paribas General Partner V" ≠ "BNP Paribas Funds").
+ */
+export function sameGeneration(gpName: string, fundName: string): boolean {
+  const g = generationOf(gpName);
+  return !g || g === generationOf(fundName);
+}
+
 /** Words too common to be a provider brand. */
 const BRAND_NOISE = new Set(
-  "the la le les de du des et and of banque bank banca banco fund funds fonds luxembourg lux international internationale european europe global capital asset assets management managers investment investments services service trust trustees financial finance partners partner group groupe company societe first new advisory advisors consulting conseil corporate solutions fiduciaire fiduciary audit tax accounting legal law private wealth securities custody depositary administration administrative compliance risk data digital it systems technologies technology"
+  "the la le les de du des et and of banque bank banca banco fund funds fonds luxembourg lux international internationale european europe global capital asset assets management managers investment investments services service trust trustees financial finance partners partner group groupe company societe first new advisory advisors consulting conseil corporate solutions fiduciaire fiduciary audit tax accounting legal law private wealth securities custody depositary administration administrative compliance risk data digital it systems technologies technology governance gestion patrimoine family office invest conseils business support"
     .split(" "),
 );
+/** Kind: constant. A brand word appears in at most this many company names (of all kinds). */
+export const BRAND_MAX_COMPANIES = 30;
 /** Kind: function. A service provider's brand word (first distinctive word), or "". */
 export function brandOf(name: string): string {
   const w = plain(name).split(" ").find((x) => x.length >= 3 && !BRAND_NOISE.has(x) && !/^\d+$/.test(x));
@@ -214,12 +232,33 @@ export function planGroups(input: { companies: CompanyLite[]; rels: Rel[]; compa
   }
   for (const gp of input.companies) {
     if (gp.fundRole !== "general_partner") continue;
-    const funds = fundsByStem.get(stem(gp.name)) ?? [];
+    const all = (fundsByStem.get(stem(gp.name)) ?? []).filter((f) => sameGeneration(gp.name, f.name));
+    // A numbered GP and an exactly numbered fund: only that one. An unnumbered GP: every fund of the name (max 5).
+    const funds = generationOf(gp.name) ? all.slice(0, 1) : all;
     if (!funds.length || funds.length > 5) continue;
     for (const f of funds) {
       const key = structure({ id: f.id, lei: f.lei, name: f.name }, members.get(fundKey(f))?.size ? "umbrella_fund" : "head");
       member(key, gp.id, { role: "general_partner", source: "name_rule", confidence: 0.7, evidence: `name: ${gp.name} ↔ ${f.name}` });
     }
+  }
+  // The same umbrella under two LEIs: GLEIF points sub-funds at an umbrella LEI we do not hold (no head company),
+  // while the CSSF lists the same compartments under our umbrella company. Fold such a headless structure into the
+  // headed one that holds at least half of its sub-funds (and 2+), so one umbrella = one structure.
+  const headedOf = new Map<string, string[]>();
+  for (const [key, g] of groups) if (g.kind === "fund_structure" && g.headCompanyId) for (const id of members.get(key)?.keys() ?? []) headedOf.set(id, [...(headedOf.get(id) ?? []), key]);
+  for (const [key, g] of [...groups]) {
+    if (g.kind !== "fund_structure" || g.headCompanyId) continue;
+    const ms = members.get(key);
+    const subs = [...(ms?.entries() ?? [])].filter(([, m]) => m.role === "sub_fund");
+    if (!ms || !subs.length) continue;
+    const votes = new Map<string, number>();
+    for (const [id] of subs) for (const k of headedOf.get(id) ?? []) if (k !== key) votes.set(k, (votes.get(k) ?? 0) + 1);
+    const best = [...votes].sort((x, y) => y[1] - x[1])[0];
+    if (!best || best[1] < Math.max(2, subs.length / 2)) continue;
+    const target = groups.get(best[0])!;
+    for (const [id, m] of ms) if (!members.get(best[0])?.has(id)) member(best[0], id, { ...m, evidence: `${m.evidence} (umbrella LEI ${g.headLei ?? "?"} = ${target.name})` });
+    members.delete(key);
+    groups.delete(key);
   }
   // Structures found only through vehicles are "name_rule" groups.
   for (const [key, g] of groups) {
@@ -244,11 +283,15 @@ export function planGroups(input: { companies: CompanyLite[]; rels: Rel[]; compa
       inProvider.add(id);
     }
   }
+  // A brand word must be rare across ALL companies: "euro" (1 700+ names), "sarl", "alpha", "succursale" are not
+  // brands; "arendt" (7), "arcado" (12), "apex" (29) are.
+  const wordFreq = new Map<string, number>();
+  for (const c of input.companies) for (const w of new Set(plain(c.name).split(" "))) if (w.length >= 3) wordFreq.set(w, (wordFreq.get(w) ?? 0) + 1);
   const byBrand = new Map<string, CompanyLite[]>();
   for (const c of input.companies) {
     if (!c.isServiceProvider || inProvider.has(c.id)) continue;
     const b = brandOf(c.name);
-    if (b) byBrand.set(b, [...(byBrand.get(b) ?? []), c]);
+    if (b && b.length >= 4 && (wordFreq.get(b) ?? 0) <= BRAND_MAX_COMPANIES) byBrand.set(b, [...(byBrand.get(b) ?? []), c]);
   }
   for (const [b, list] of byBrand) {
     if (list.length < 2) continue;
@@ -377,12 +420,16 @@ export async function ensureCompartmentCompanies(): Promise<{ compartments: Comp
     .where(inArray(companyIdentifiers.scheme, ["cssf_compartment", "lei"]));
   const byCode = new Map(ids.filter((i) => i.scheme === "cssf_compartment").map((i) => [i.value, i.companyId]));
   const byLei = new Map(ids.filter((i) => i.scheme === "lei").map((i) => [i.value, i.companyId]));
+  const codesOf = new Map<string, Set<string>>();
+  for (const i of ids) if (i.scheme === "cssf_compartment") codesOf.set(i.companyId, new Set([...(codesOf.get(i.companyId) ?? []), i.value]));
   const leiTaken = new Set((await db.select({ lei: companies.lei }).from(companies).where(sql`${companies.lei} is not null`)).map((r) => r.lei!));
   const out: Compartment[] = [];
   let created = 0;
   const createdIds: string[] = [];
   for (const r of rows) {
     let companyId = byCode.get(r.code) ?? (r.lei ? byLei.get(r.lei) : undefined);
+    // A company that already is another compartment (other code) is another sub-fund: never give it a second code.
+    if (companyId && !byCode.has(r.code) && codesOf.get(companyId)?.size) companyId = undefined;
     const name = (r.label ?? r.code).trim();
     await db.transaction(async (tx) => {
       await withActor(tx, "engine:groups");
@@ -405,6 +452,7 @@ export async function ensureCompartmentCompanies(): Promise<{ compartments: Comp
       if (!byCode.has(r.code)) {
         await tx.insert(companyIdentifiers).values({ companyId: companyId!, scheme: "cssf_compartment", value: r.code, source: "cssf" }).onConflictDoNothing();
         byCode.set(r.code, companyId!);
+        codesOf.set(companyId!, new Set([...(codesOf.get(companyId!) ?? []), r.code]));
       }
     });
     out.push({ umbrellaId: r.umbrella_id, companyId: companyId!, code: r.code });

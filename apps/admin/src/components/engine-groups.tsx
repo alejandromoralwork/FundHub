@@ -17,8 +17,8 @@ import { useRouter } from "next/navigation";
 import { Alert, Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Table, Tabs, Tag, Typography } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import type { GroupKind, GroupLayer, GroupRole } from "@fundhub/engine-db/enums";
-import type { groupDetail, groupsPage, GroupFilters } from "@/lib/engine-data";
-import { addGroupMember, createGroup, deleteGroup, findCompanies, findGroups, removeGroupMember, updateGroup } from "@/lib/engine-actions";
+import type { groupDetail, groupReviewPage, groupsPage, GroupFilters, GroupReviewFilters } from "@/lib/engine-data";
+import { addGroupMembers, createGroup, deleteGroup, findCompanies, findGroups, groupMembersBulk, mergeGroupInto, removeGroupMember, updateGroup } from "@/lib/engine-actions";
 import { FUND_ROLE_LABEL, GROUP_KIND_LABEL, GROUP_ROLE_LABEL, GROUP_SOURCE_COLOR, LAYER_LABEL, REGIME_COLOR, REGIME_LABEL, optionsOf } from "@/lib/fund-labels";
 import type { FundRegime, FundRole } from "@fundhub/engine-db/enums";
 import { fmt } from "./engine-overview";
@@ -29,7 +29,7 @@ type Detail = NonNullable<Awaited<ReturnType<typeof groupDetail>>>;
 type Row = Page["groups"][number] & { children?: Row[] };
 
 /** Kind: constant. Which group kinds belong to which layer (for the create form). */
-const KINDS_OF: Record<GroupLayer, GroupKind[]> = { corporate: ["corporate_group"], fund: ["fund_platform", "fund_structure"], service_provider: ["provider_group"] };
+const KINDS_OF: Record<GroupLayer, GroupKind[]> = { corporate: ["corporate_group"], fund: ["manager_group", "fund_structure", "fund_platform"], service_provider: ["provider_group"] };
 
 /** Kind: React component. Type-ahead picker for a group (server search). */
 function GroupPicker({ value, onChange, placeholder }: { value?: number | null; onChange?: (v: number | null) => void; placeholder?: string }) {
@@ -48,18 +48,24 @@ function GroupPicker({ value, onChange, placeholder }: { value?: number | null; 
   );
 }
 
-/** Kind: React component. Type-ahead picker for a company. */
-function CompanyPicker({ value, onChange }: { value?: string; onChange?: (v: string) => void }) {
+/** Kind: React component. Type-ahead picker for several companies (keeps earlier picks while you search again). */
+function CompaniesPicker({ value, onChange }: { value?: string[]; onChange?: (v: string[]) => void }) {
   const [options, setOptions] = useState<{ value: string; label: string }[]>([]);
+  const [known, setKnown] = useState<Map<string, string>>(new Map());
   return (
     <Select
+      mode="multiple"
       showSearch
       filterOption={false}
       value={value}
-      placeholder="Name, RCS number or LEI"
-      onSearch={async (q) => setOptions((await findCompanies(q)).map((c) => ({ value: c.id, label: `${c.name}${c.rcsNumber ? ` · ${c.rcsNumber}` : ""} · ${c.kind.replace(/_/g, " ")}` })))}
+      placeholder="Type a name, RCS number or LEI; pick as many as you need"
+      onSearch={async (q) => {
+        const found = (await findCompanies(q)).map((c) => ({ value: c.id, label: `${c.name}${c.rcsNumber ? ` · ${c.rcsNumber}` : ""} · ${c.kind.replace(/_/g, " ")}` }));
+        setKnown((k) => new Map([...k, ...found.map((o) => [o.value, o.label] as [string, string])]));
+        setOptions(found);
+      }}
       onChange={onChange}
-      options={options}
+      options={[...options, ...(value ?? []).filter((v) => !options.some((o) => o.value === v)).map((v) => ({ value: v, label: known.get(v) ?? v }))]}
     />
   );
 }
@@ -122,7 +128,7 @@ export function GroupsView({ page, filters }: { page: Page; filters: GroupFilter
   return (
     <Card
       title="Company groups"
-      extra={<NewGroup layer={layer} />}
+      extra={<Space><Link href="/engine/groups/review"><Button>Review links</Button></Link><NewGroup layer={layer} /></Space>}
     >
       <Typography.Paragraph type="secondary">
         Corporate groups come from GLEIF parents; fund platforms (a ManCo / AIFM and its funds) and fund structures (umbrella → sub-funds, feeders,
@@ -171,8 +177,22 @@ export function GroupDetailView({ d, canEdit }: { d: Detail; canEdit: boolean })
   const [editing, setEditing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [showEnded, setShowEnded] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [bulk, setBulk] = useState<null | "role" | "move">(null);
+  const [merging, setMerging] = useState(false);
   const [editForm] = Form.useForm();
   const [addForm] = Form.useForm();
+  const [bulkForm] = Form.useForm();
+  const [mergeForm] = Form.useForm();
+  const doBulk = (op: "remove" | "confirm" | "role" | "move", extra: Record<string, unknown> = {}) =>
+    run(async () => {
+      const r = await groupMembersBulk(g.id, { op, companyIds: selected, ...extra });
+      if (!r.error) {
+        setSelected([]);
+        setBulk(null);
+      }
+      return r;
+    });
   const current = d.members.filter((m) => !m.validTo);
   const shown = showEnded ? d.members : current;
 
@@ -193,6 +213,7 @@ export function GroupDetailView({ d, canEdit }: { d: Detail; canEdit: boolean })
             <Space>
               <Button onClick={() => setEditing(true)}>Edit</Button>
               <NewGroup layer={g.layer as GroupLayer} parentGroupId={g.id} label="New sub-group" />
+              <Button onClick={() => setMerging(true)}>Merge into…</Button>
               {g.source === "manual" && (
                 <Popconfirm title="Delete this staff group? Its sub-groups move to the top level." onConfirm={() => run(async () => { const r = await deleteGroup(g.id); if (!r.error) router.push("/engine/groups"); return r; })}>
                   <Button danger>Delete</Button>
@@ -237,11 +258,24 @@ export function GroupDetailView({ d, canEdit }: { d: Detail; canEdit: boolean })
         extra={
           <Space>
             {d.members.length > current.length && <Button size="small" type="link" onClick={() => setShowEnded(!showEnded)}>{showEnded ? "Hide ended" : "Show ended"}</Button>}
-            {canEdit && <Button size="small" icon={<PlusOutlined />} onClick={() => setAdding(true)}>Add company</Button>}
+            {canEdit && <Button size="small" icon={<PlusOutlined />} onClick={() => setAdding(true)}>Add companies</Button>}
           </Space>
         }
       >
+        {canEdit && selected.length > 0 && (
+          <Space wrap style={{ marginBottom: 8 }}>
+            <Typography.Text strong>{selected.length} selected:</Typography.Text>
+            <Button size="small" onClick={() => doBulk("confirm")} loading={pending}>Confirm (keep on rebuild)</Button>
+            <Button size="small" onClick={() => setBulk("role")}>Change role…</Button>
+            <Button size="small" onClick={() => setBulk("move")}>Move to group…</Button>
+            <Popconfirm title={`Remove ${selected.length} members? The builder will not add them back.`} onConfirm={() => doBulk("remove")}>
+              <Button size="small" danger loading={pending}>Remove</Button>
+            </Popconfirm>
+            <Button size="small" type="link" onClick={() => setSelected([])}>Clear</Button>
+          </Space>
+        )}
         <Table size="small" rowKey="id" dataSource={shown} pagination={{ pageSize: 50 }}
+          rowSelection={canEdit ? { selectedRowKeys: shown.filter((m) => selected.includes(m.companyId)).map((m) => m.id), getCheckboxProps: (m) => ({ disabled: !!m.validTo }), onChange: (_, rows) => setSelected(rows.map((r) => r.companyId)), preserveSelectedRowKeys: true } : undefined}
           columns={[
             { title: "Company", render: (_, m) => <Link href={`/engine/companies/${m.companyId}`}>{m.name}</Link> },
             { title: "Role", dataIndex: "role", render: (r: string) => <Tag>{GROUP_ROLE_LABEL[r as GroupRole] ?? r}</Tag>, width: 140 },
@@ -285,14 +319,108 @@ export function GroupDetailView({ d, canEdit }: { d: Detail; canEdit: boolean })
         </Form>
       </Modal>
 
-      <Modal title="Add a company" open={adding} onCancel={() => setAdding(false)} onOk={() => addForm.submit()} confirmLoading={pending} destroyOnHidden>
+      <Modal title="Add companies" open={adding} onCancel={() => setAdding(false)} onOk={() => addForm.submit()} confirmLoading={pending} destroyOnHidden>
         <Form form={addForm} layout="vertical" initialValues={{ role: g.kind === "fund_structure" ? "sub_fund" : g.kind === "fund_platform" ? "managed_fund" : g.kind === "corporate_group" ? "subsidiary" : "member" }}
-          onFinish={(v) => run(async () => { const r = await addGroupMember(g.id, v); if (!r.error) { setAdding(false); addForm.resetFields(); } return r; })}>
-          <Form.Item name="companyId" label="Company" rules={[{ required: true }]}><CompanyPicker /></Form.Item>
+          onFinish={(v) => run(async () => { const r = await addGroupMembers(g.id, v); if (!r.error) { setAdding(false); addForm.resetFields(); } return r; })}>
+          <Form.Item name="companyIds" label="Companies" rules={[{ required: true }]}><CompaniesPicker /></Form.Item>
           <Form.Item name="role" label="Role"><Select options={optionsOf(GROUP_ROLE_LABEL)} /></Form.Item>
           <Form.Item name="evidence" label="Why (optional)"><Input placeholder="e.g. same promoter, annual report 2025" /></Form.Item>
         </Form>
       </Modal>
+
+      <Modal title={bulk === "role" ? `Change the role of ${selected.length} members` : `Move ${selected.length} members to another group`} open={!!bulk} onCancel={() => setBulk(null)} onOk={() => bulkForm.submit()} confirmLoading={pending} destroyOnHidden>
+        <Form form={bulkForm} layout="vertical" onFinish={(v) => doBulk(bulk!, v)}>
+          {bulk === "role" ? (
+            <Form.Item name="role" label="Role" rules={[{ required: true }]}><Select options={optionsOf(GROUP_ROLE_LABEL)} /></Form.Item>
+          ) : (
+            <Form.Item name="targetGroupId" label="Group" rules={[{ required: true }]} extra="They keep their role; this group keeps the history."><GroupPicker /></Form.Item>
+          )}
+        </Form>
+      </Modal>
+
+      <Modal title={`Merge "${g.name}" into another group`} open={merging} onCancel={() => setMerging(false)} onOk={() => mergeForm.submit()} confirmLoading={pending} destroyOnHidden>
+        <Form form={mergeForm} layout="vertical"
+          onFinish={(v) => run(async () => { const r = await mergeGroupInto(g.id, v.targetGroupId); if (!r.error) { setMerging(false); router.push(`/engine/groups/${v.targetGroupId}`); } return r; })}>
+          <Typography.Paragraph type="secondary">All {current.length} current members move there with their roles; sub-groups move under it. {g.source === "manual" ? "This staff group is then deleted." : "This generated group is left empty (the builder will not refill it)."}</Typography.Paragraph>
+          <Form.Item name="targetGroupId" label="Into group" rules={[{ required: true }]}><GroupPicker /></Form.Item>
+        </Form>
+      </Modal>
     </Space>
+  );
+}
+
+/** Kind: type alias. The review page's data. */
+type Review = Awaited<ReturnType<typeof groupReviewPage>>;
+
+/**
+ * Kind: React component. Review links: generated memberships that are not certain (name rules) and companies in
+ * several fund structures, with Confirm / Remove per row or for a selection.
+ */
+export function GroupReviewView({ data, filters, canEdit }: { data: Review; filters: GroupReviewFilters; canEdit: boolean }) {
+  const router = useRouter();
+  const { run, pending } = useAction();
+  const [selected, setSelected] = useState<string[]>([]);
+  const go = (patch: Partial<GroupReviewFilters>) => {
+    const next = { ...filters, page: undefined, ...patch };
+    const q = new URLSearchParams(Object.entries(next).filter(([, v]) => v !== undefined && v !== "") as [string, string][]);
+    router.push(`/engine/groups/review${q.size ? `?${q}` : ""}`);
+    setSelected([]);
+  };
+  const keyOf = (r: Review["rows"][number]) => `${r.group_id}|${r.company_id}`;
+  const act = (op: "remove" | "confirm", keys: string[]) =>
+    run(async () => {
+      const byGroup = new Map<number, string[]>();
+      for (const k of keys) {
+        const [gid, cid] = k.split("|");
+        byGroup.set(Number(gid), [...(byGroup.get(Number(gid)) ?? []), cid]);
+      }
+      let last: { ok?: string; error?: string } = {};
+      for (const [gid, ids] of byGroup) {
+        last = await groupMembersBulk(gid, { op, companyIds: ids });
+        if (last.error) return last;
+      }
+      setSelected([]);
+      return { ok: `${keys.length} link${keys.length === 1 ? "" : "s"} ${op === "remove" ? "removed" : "confirmed"}` };
+    });
+  return (
+    <Card title="Review group links" extra={<Link href="/engine/groups">← Groups</Link>}>
+      <Alert type="info" showIcon style={{ marginBottom: 12 }}
+        message="Confirm keeps a link for good (rebuilds no longer change it); Remove ends it for good (rebuilds do not add it back)."
+        description="“Uncertain links” are made by name rules (general partner ↔ fund, provider brand). “Several structures” lists companies sitting in more than one fund structure: usually one link is wrong (two sources disagree), except feeder / master funds." />
+      <Space wrap style={{ marginBottom: 12, width: "100%", justifyContent: "space-between" }}>
+        <Space wrap>
+          <Tabs activeKey={data.view} onChange={(view) => go({ view, kind: undefined })} items={[
+            { key: "weak", label: `Uncertain links (${data.counts.weak})` },
+            { key: "multi", label: `Several structures (${data.counts.multi} companies)` },
+          ]} />
+          {data.view === "weak" && <Select allowClear placeholder="Group kind" style={{ width: 200 }} value={filters.kind} onChange={(kind) => go({ kind })} options={optionsOf(GROUP_KIND_LABEL)} />}
+          <Input.Search allowClear placeholder="Company or group name" defaultValue={filters.q} style={{ width: 240 }} onSearch={(q) => go({ q })} />
+        </Space>
+        {canEdit && (
+          <Space>
+            <Button disabled={!selected.length} loading={pending} onClick={() => act("confirm", selected)}>Confirm selected ({selected.length})</Button>
+            <Popconfirm title={`Remove ${selected.length} links for good?`} onConfirm={() => act("remove", selected)}>
+              <Button disabled={!selected.length} loading={pending} danger>Remove selected</Button>
+            </Popconfirm>
+          </Space>
+        )}
+      </Space>
+      <Table size="small" rowKey={keyOf} dataSource={data.rows}
+        rowSelection={canEdit ? { selectedRowKeys: selected, onChange: (keys) => setSelected(keys as string[]), preserveSelectedRowKeys: true } : undefined}
+        pagination={{ current: data.page, pageSize: data.pageSize, total: data.total, showSizeChanger: false, onChange: (page) => go({ page: String(page) }) }}
+        columns={[
+          { title: "Company", render: (_, r) => <Space direction="vertical" size={0}><Link href={`/engine/companies/${r.company_id}`}>{r.company}</Link><Typography.Text type="secondary">{r.company_kind.replace(/_/g, " ")}</Typography.Text></Space> },
+          { title: "Role", dataIndex: "role", width: 130, render: (x: string) => <Tag>{GROUP_ROLE_LABEL[x as GroupRole] ?? x}</Tag> },
+          { title: "Group", render: (_, r) => <Space direction="vertical" size={0}><Link href={`/engine/groups/${r.group_id}`}>{r.group_name}</Link><Typography.Text type="secondary">{GROUP_KIND_LABEL[r.group_kind as GroupKind] ?? r.group_kind}</Typography.Text></Space> },
+          { title: "Source", dataIndex: "source", width: 120, render: (x: string, r) => <Tag color={GROUP_SOURCE_COLOR[x]}>{x}{r.confidence < 1 ? ` ${Math.round(r.confidence * 100)}%` : ""}</Tag> },
+          { title: "Why", dataIndex: "evidence", render: (v: string | null) => <Typography.Text type="secondary" ellipsis={{ tooltip: v }} style={{ maxWidth: 320 }}>{v ?? "—"}</Typography.Text> },
+          ...(canEdit ? [{ title: "", width: 150, render: (_: unknown, r: Review["rows"][number]) => (
+            <Space size={4}>
+              <Button size="small" type="link" onClick={() => act("confirm", [keyOf(r)])}>Confirm</Button>
+              <Button size="small" type="link" danger onClick={() => act("remove", [keyOf(r)])}>Remove</Button>
+            </Space>
+          ) }] : []),
+        ]} />
+    </Card>
   );
 }

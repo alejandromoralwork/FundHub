@@ -578,6 +578,44 @@ export async function groupDetail(id: number) {
   return plain({ group, path: path.rows[0]?.path ?? group.name, depth: path.rows[0]?.depth ?? 1, children, members, parent: parentOptions[0] ?? null });
 }
 
+/** Kind: type alias. Filters of the group-link review page. */
+export type GroupReviewFilters = { view?: string; kind?: string; q?: string; page?: string };
+
+/**
+ * Kind: async function. Group links worth a person's look:
+ *   view "weak"  — generated memberships that are not certain (name rules, confidence < 1);
+ *   view "multi" — companies in more than one fund structure (often a wrong link, sometimes a feeder / master).
+ */
+export async function groupReviewPage(f: GroupReviewFilters) {
+  const pageSize = 100;
+  const page = Math.max(1, Number(f.page) || 1);
+  const view = f.view === "multi" ? "multi" : "weak";
+  const kind = f.kind && /^[a-z_]{3,30}$/.test(f.kind) ? f.kind : null;
+  const term = f.q?.trim() ? `%${f.q.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
+  const base =
+    view === "weak"
+      ? sql`m.valid_to is null and m.source <> 'manual' and (m.confidence < 1 or m.source = 'name_rule')`
+      : sql`m.valid_to is null and g.kind = 'fund_structure' and m.company_id in (
+          select m2.company_id from core.company_group_members m2 join core.company_groups g2 on g2.id = m2.group_id
+          where m2.valid_to is null and g2.kind = 'fund_structure' group by 1 having count(*) > 1)`;
+  const where = sql`${base}${kind ? sql` and g.kind = ${kind}` : sql``}${term ? sql` and (c.canonical_name ilike ${term} or g.name ilike ${term})` : sql``}`;
+  const [rows, [{ n }], counts] = await Promise.all([
+    engineDb.execute<{ group_id: number; group_name: string; group_kind: string; company_id: string; company: string; company_kind: string; role: string; source: string; confidence: number; evidence: string | null }>(sql`
+      select g.id as group_id, g.name as group_name, g.kind as group_kind, c.id as company_id, c.canonical_name as company, c.company_kind,
+             m.role, m.source, m.confidence, m.evidence
+      from core.company_group_members m join core.company_groups g on g.id = m.group_id join core.companies c on c.id = m.company_id
+      where ${where}
+      order by ${view === "multi" ? sql`c.canonical_name, g.name` : sql`m.confidence, g.name, c.canonical_name`}
+      limit ${pageSize} offset ${(page - 1) * pageSize}`),
+    engineDb.execute<{ n: number }>(sql`select count(*)::int as n from core.company_group_members m join core.company_groups g on g.id = m.group_id join core.companies c on c.id = m.company_id where ${where}`).then((r) => r.rows),
+    engineDb.execute<{ weak: number; multi: number }>(sql`
+      select (select count(*) from core.company_group_members m where m.valid_to is null and m.source <> 'manual' and (m.confidence < 1 or m.source = 'name_rule'))::int as weak,
+             (select count(*) from (select m.company_id from core.company_group_members m join core.company_groups g on g.id = m.group_id
+               where m.valid_to is null and g.kind = 'fund_structure' group by 1 having count(*) > 1) x)::int as multi`),
+  ]);
+  return plain({ view, rows: rows.rows, total: n, page, pageSize, counts: counts.rows[0] });
+}
+
 /** Kind: async function. Groups whose name matches (to pick a parent or a group to add a company to). */
 export async function searchGroups(q: string) {
   const term = q.trim();

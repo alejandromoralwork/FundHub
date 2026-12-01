@@ -190,6 +190,26 @@ A full copy of the CSSF eDesk register, kept up to date and with its history. Co
   - `ops.settings` key `cssf_baseline` (`until`) sets its end. Events before it are flagged `baseline = true` and hidden by default, so the movements list shows only real changes.
 - Some types have no licence lines at the CSSF (banks `B`, funds): for those, the type itself is the licence.
 
+### Fixing groups (bad links)
+
+**Why links went wrong (fixed 2026-12-01):**
+- **Merged look-alikes:** sub-funds with generic names ("EURO BOND", "Global Equity") at the same administrator's address were merged into one company by the name + postcode rule. That company then sat in several umbrellas.
+  - Now the resolver never links by name when the company holds a different LEI, RCS number or CSSF compartment (`EXCLUSIVE_SCHEMES` in `core/resolve.ts`).
+  - `engine companies:split-conflicts [--apply]` repairs existing cases:
+    - pass 1 clusters a company's records by shared LEI / RCS / compartment;
+    - pass 2 gives each extra CSSF compartment code its own sub-fund;
+    - then run `build_groups`.
+  - First run: 487 companies became 542 new ones, and 156 compartments were split off.
+- **General partners matched to the wrong fund:** the fund generation must now match ("GP II" never links to "Fund IV" or to an unnumbered fund).
+- **Brand groups:** a brand word must appear in at most 30 company names. "Euro", "Sarl", "Alpha" and "Succursale" no longer make groups.
+- **Same umbrella under two LEIs:** a headless GLEIF structure that shares at least half its sub-funds with a structure we know is folded into it.
+- **Result:** companies in several fund structures went from 730 to 124.
+
+**Console:**
+- **Groups → a group:** select members, then **Confirm** (rebuilds keep the link), **Change role**, **Move to group…** or **Remove** (rebuilds never re-add it). **Add companies** takes several at once. **Merge into…** moves every member into another group.
+- **Groups → Review links** (`/engine/groups/review`) lists the uncertain generated links and the companies in several structures, to confirm or remove in bulk.
+- New kind **Asset manager group** (`manager_group`, fund layer): staff-made, for an asset manager / sponsor and everything it runs (ManCo / AIFM, GPs, funds, sub-funds, SPVs). Fund structures can sit under it, since their parent group is editable.
+
 ## Service mandates and fund lifecycle
 
 **Mandates** (`core.mandates`, evidence in `core.mandate_evidence`, roles in `ops.mandate_roles`) record who serves each fund and sub-fund (ManCo / AIFM, depositary, central administration, auditor…), as **episodes with real dates**:

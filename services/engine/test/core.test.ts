@@ -39,6 +39,9 @@ class MemStore implements ResolverStore {
   async findByIdentifier(scheme: IdScheme, value: string) {
     return this.ids.get(`${scheme}:${value}`) ?? null;
   }
+  async identifiersOf(companyId: string, schemes: IdScheme[]) {
+    return [...this.ids].filter(([k, v]) => v === companyId && schemes.includes(k.split(":")[0] as IdScheme)).map(([k]) => ({ scheme: k.split(":")[0] as IdScheme, value: k.slice(k.indexOf(":") + 1) }));
+  }
   async findByName(n: string) {
     return [...this.companies].filter(([, e]) => e.normalizedName === n).map(([companyId, e]) => ({ companyId, postcode: e.postcode }));
   }
@@ -101,6 +104,24 @@ test("resolve: same name in another postcode is NOT merged, only flagged for rev
   const r2 = await resolveRecord(b, store);
   assert.notEqual(r1.companyId, r2.companyId);
   assert.equal(store.candidates.at(-1)!.decision, "pending");
+});
+
+test("resolve: same name + same postcode but a different LEI is another entity (sub-funds named alike)", async () => {
+  const store = new MemStore();
+  const subFund = (lei: string): ParsedRecord => ({
+    source: "gleif", externalId: lei, state: "found", facts: { name: "EURO BOND", address: { raw: "60 avenue J.F. Kennedy, L-1855 Luxembourg", postcode: "1855" } },
+    identifiers: [{ scheme: "lei", value: lei }], names: [],
+  });
+  const a = subFund("529900AAAAAAAAAAAA01");
+  const r1 = await resolveRecord(a, store);
+  store.touch(r1.companyId, a);
+  const r2 = await resolveRecord(subFund("529900BBBBBBBBBBBB02"), store);
+  assert.notEqual(r1.companyId, r2.companyId); // was merged before: generic name, same administrator address
+  // A record with NO conflicting identifier (e.g. a website page) still links by name + postcode.
+  const plain: ParsedRecord = { source: "website", externalId: "w1", state: "found", facts: { name: "EURO BOND", address: { raw: "x", postcode: "1855" } }, identifiers: [], names: [] };
+  store.touch(r2.companyId, subFund("529900BBBBBBBBBBBB02"));
+  const r3 = await resolveRecord(plain, store);
+  assert.equal(r3.method, "new"); // two candidates at that place now: not unique, so a new entity + review
 });
 
 test("diff: a new filing on the next capture is exactly one new_filing event", () => {

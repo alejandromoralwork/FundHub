@@ -42,7 +42,7 @@ import {
 } from "@fundhub/engine-db/schema";
 import { diffRecords, type Change } from "../core/diff";
 import { normalizeName, sameValue } from "../core/normalize";
-import { resolveRecord, STRONG_SCHEMES, type ResolverStore } from "../core/resolve";
+import { contradicts, resolveRecord, STRONG_SCHEMES, type ResolverStore } from "../core/resolve";
 import type { ParsedRecord } from "../core/types";
 import { cleanRecord, domainOf } from "./clean";
 import { detectMentions } from "./mentions";
@@ -75,6 +75,13 @@ export class DbResolverStore implements ResolverStore {
   async findByIdentifier(scheme: IdScheme, value: string) {
     const [r] = await this.tx.select({ id: companyIdentifiers.companyId }).from(companyIdentifiers).where(and(eq(companyIdentifiers.scheme, scheme), eq(companyIdentifiers.value, value)));
     return r?.id ?? null;
+  }
+  async identifiersOf(companyId: string, schemes: IdScheme[]) {
+    if (!schemes.length) return [];
+    return this.tx
+      .select({ scheme: companyIdentifiers.scheme, value: companyIdentifiers.value })
+      .from(companyIdentifiers)
+      .where(and(eq(companyIdentifiers.companyId, companyId), inArray(companyIdentifiers.scheme, schemes)));
   }
   async findByName(normalizedName: string) {
     return this.tx
@@ -119,7 +126,9 @@ export async function wouldCreateCompany(tx: EngineTx, rec: ParsedRecord, linked
   if (name.length >= 3) {
     const same = await store.findByName(name);
     const pc = rec.facts.address?.postcode ?? null;
-    if (pc && same.filter((s) => s.postcode === pc).length === 1) return false;
+    const place = [];
+    if (pc) for (const s of same) if (s.postcode === pc && !(await contradicts(store, s.companyId, rec))) place.push(s);
+    if (place.length === 1) return false;
   }
   return true;
 }

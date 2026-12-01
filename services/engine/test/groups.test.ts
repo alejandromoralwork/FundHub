@@ -13,7 +13,7 @@ import { fundProfile, mergeKind, vehicleOf, type FundProfileInput } from "@fundh
 import { companies, companyGroupMembers, companyGroups } from "@fundhub/engine-db/schema";
 import { managerRole, planManagerMandates, type CurrentMandate, type ManagerLink } from "../src/pipeline/mandates";
 import { addressKey, pickProvider, planDomiciliation, type Client, type Provider } from "../src/pipeline/domiciliation";
-import { brandOf, csvFields, persist, planGroups, stem, type CompanyLite, type GroupPlan, type Rel } from "../src/pipeline/groups";
+import { brandOf, csvFields, generationOf, persist, planGroups, sameGeneration, stem, type CompanyLite, type GroupPlan, type Rel } from "../src/pipeline/groups";
 
 const base: FundProfileInput = { name: "", cssfTypes: [], cssfGroups: [], cssfSubGroups: [] };
 const fp = (i: Partial<FundProfileInput>) => fundProfile({ ...base, ...i });
@@ -76,6 +76,34 @@ test("legal vehicle from texts and name suffixes", () => {
 });
 
 // ------------------------------------------------------------------ helpers
+
+test("general partners: the fund generation must match (the wrong links seen in production)", () => {
+  assert.equal(generationOf("Arini Credit Opportunities Fund I, GP S.à r.l."), "i");
+  assert.equal(generationOf("Blue Ocean GP S.à r.l."), "");
+  assert.equal(sameGeneration("Arini Credit Opportunities Fund I, GP S.à r.l.", "Arini Credit Opportunities Fund II SCSp SICAV-RAIF"), false);
+  assert.equal(sameGeneration("Core Infrastructure GP II", "Core Infrastructure Fund IV SCSp"), false);
+  assert.equal(sameGeneration("Allianz European Infrastructure II GP S.à r.l.", "Allianz European Infrastructure Fund S.A. RAIF"), false);
+  assert.equal(sameGeneration("BNP Paribas General Partner V", "BNP Paribas Funds"), false);
+  assert.equal(sameGeneration("NH GP PE FIII S.à r.l.", "NH PE FIII SCSp"), true);
+  assert.equal(sameGeneration("Schroders Capital FOCUS IV GP S.à r.l.", "Schroders Capital Focus IV (LUX), SCSp"), true);
+  assert.equal(sameGeneration("Blue Ocean GP S.à r.l.", "Blue Ocean Fund II SCSp"), true); // unnumbered GP: any vintage
+  const co = (id: string, name: string, kind: string, fundRole: string | null): CompanyLite => ({ id, name, lei: null, isServiceProvider: false, kind, fundRole });
+  const plan = planGroups({
+    companies: [co("f1", "Core Infrastructure Fund IV SCSp", "fund", "standalone_fund"), co("f2", "Core Infrastructure Fund II SCSp", "fund", "standalone_fund"), co("g2", "Core Infrastructure GP II S.à r.l.", "fund_vehicle", "general_partner")],
+    rels: [], compartments: [], leiInfo: new Map(),
+  });
+  const gpIn = [...plan.members].filter(([, ms]) => ms.has("g2"));
+  assert.equal(gpIn.length, 1);
+  assert.ok(gpIn[0][1].has("f2") || plan.groups.get(gpIn[0][0])!.name.includes("II"));
+});
+
+test("brand groups: only rare words are brands", () => {
+  const sp = (id: string, name: string): CompanyLite => ({ id, name, lei: null, isServiceProvider: true, kind: "service_provider", fundRole: null });
+  const fillers = Array.from({ length: 40 }, (_, i) => ({ id: `x${i}`, name: `Euro Holding ${i} S.A.`, lei: null, isServiceProvider: false, kind: "corporate", fundRole: null }));
+  const plan = planGroups({ companies: [sp("a", "EURO CONSEIL"), sp("b", "EURO TRAINING CONSULTING"), sp("c", "ARENDT & MEDERNACH"), sp("d", "ARENDT REGULATORY & CONSULTING S.A."), ...fillers], rels: [], compartments: [], leiInfo: new Map() });
+  const names = [...plan.groups.values()].filter((g) => g.kind === "provider_group").map((g) => g.name);
+  assert.deepEqual(names, ["Arendt"]);
+});
 
 test("csvFields, stem, brandOf", () => {
   assert.deepEqual(csvFields('"A","B ""x"", y",,"D"'), ["A", 'B "x", y', "", "D"]);
