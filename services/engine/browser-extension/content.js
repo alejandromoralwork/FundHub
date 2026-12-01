@@ -81,7 +81,30 @@
     if (!checkOnScreen()) return true;
     if (await waitCheckClears()) return true;
     if (limitOnScreen()) return false;
+    // Before reloading: scroll the page and move the mouse, which often makes LBR's check go through.
+    await nudgePage();
+    if (await waitCheckClears(10_000)) return true;
+    if (limitOnScreen()) return false;
     return recoverByReload("LBR's certificate check is stuck");
+  }
+  /**
+   * Scrolls the page down and back up, with mouse moves and a scroll event: activity that often wakes LBR's
+   * certificate check (or makes a slow one appear) without reloading the page. Takes ~3 s.
+   */
+  async function nudgePage() {
+    ui.note = "LBR seems stuck — scrolling the page to wake it up…";
+    render();
+    const h = Math.max(document.body?.scrollHeight || 0, 1200);
+    const move = (y) => document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 200 + Math.round(Math.random() * 400), clientY: y, view: window }));
+    const start = window.scrollY;
+    for (const y of [h * 0.3, h * 0.6, h, h * 0.5, 0, start]) {
+      window.scrollTo({ top: y, behavior: "smooth" });
+      window.dispatchEvent(new Event("scroll"));
+      move(100 + Math.round(Math.random() * 300));
+      await sleep(450);
+    }
+    if (ui.note.startsWith("LBR seems stuck")) ui.note = "";
+    render();
   }
   /**
    * LBR verifies the LuxTrust certificate with a short "Verifying…" screen. Waits until it is gone.
@@ -676,7 +699,14 @@
             break pages;
           }
           if (misses === 1) {
-            todo.add(filing); // try this document once more
+            // The check sometimes only appears after some page activity: scroll, then try this document once more.
+            await nudgePage();
+            if (!(await passCheck())) {
+              ui.note = limitOnScreen() ? "LBR shows its access limit — stopped. Continue later with the same button." : "LBR's check stayed stuck, even after reloading — stopped. Continue later with the same button.";
+              outcome = "blocked";
+              break pages;
+            }
+            todo.add(filing);
             continue;
           }
           // Still nothing: reload the page; the run resumes after it (bulkResume), skipping what is saved.
@@ -773,7 +803,15 @@
     apWatchdog = setTimeout(async () => {
       if (!autopilotOn() || apBusy || bulk || apNextAt) return;
       if (limitOnScreen()) return autopilotStop("LBR shows its access limit (quota). Wait a while, then press Start again.");
-      // Hung check, or a page that never finished loading: a reload usually fixes it (the run continues after it).
+      // Hung check, or a page that never finished loading: scroll first (often enough), else reload (the run
+      // continues after it).
+      await nudgePage();
+      if (!checkOnScreen() && pageKind() === "company") {
+        const r = await maybeCapture(true);
+        if (r) return; // saved: autopilotStep took over
+      } else if (checkOnScreen() && (await waitCheckClears(10_000))) {
+        if (await maybeCapture(true)) return;
+      }
       if (await recoverByReload(checkOnScreen() ? "LBR's certificate check is stuck" : "the page did not finish loading")) return;
       if (checkOnScreen()) return autopilotStop("LBR's certificate check stayed stuck, even after reloading the page. Press Start again later.");
       await autopilotFailed(rcsOfPage(), "page did not become savable");
