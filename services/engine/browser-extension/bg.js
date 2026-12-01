@@ -118,7 +118,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "next":
           return reply(await call("/next"));
         case "queue":
-          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}`));
+          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}`));
+        case "claim":
+          return reply(await call(`/claim?filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}`));
         case "stats":
           return reply(await call("/stats"));
         case "engine-info": {
@@ -183,8 +185,8 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (command !== "open-next") return;
   try {
     const { filter } = await chrome.storage.local.get({ filter: "" });
-    const r = await call(`/queue?n=1&filter=${encodeURIComponent(filter)}`);
-    if (r.items && r.items[0]) await openCompany(r.items[0].rcs);
+    const r = await call(`/claim?filter=${encodeURIComponent(filter)}`);
+    if (r.rcs) await openCompany(r.rcs);
   } catch (_) {
     /* engine not running: the popup shows it */
   }

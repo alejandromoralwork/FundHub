@@ -323,7 +323,7 @@
   async function refresh() {
     const rcs = rcsOfPage();
     const [q, st, co, sw] = await Promise.all([
-      send({ type: "queue", n: 6, filter: settings.filter }),
+      send({ type: "queue", n: 6, filter: settings.filter, current: rcsOfPage() }),
       send({ type: "stats" }),
       rcs ? send({ type: "company", rcs }) : Promise.resolve(null),
       settings.sweepMode ? send({ type: "sweep", n: 3 }) : Promise.resolve(null),
@@ -866,9 +866,11 @@
   async function autopilotNext() {
     if (!autopilotOn()) return;
     await refresh();
-    const nx = ui.next.find((c) => c.rcs !== rcsOfPage());
-    if (!nx) return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
-    await send({ type: "open-here", rcs: nx.rcs });
+    // Claimed on the server: another window running the autopilot never gets the same company.
+    const c = await send({ type: "claim", filter: settings.filter, current: rcsOfPage() });
+    const rcs = c && c.ok ? c.rcs : (ui.next.find((x) => x.rcs !== rcsOfPage()) || {}).rcs; // older engine: no /claim
+    if (!rcs) return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
+    await send({ type: "open-here", rcs });
   }
 
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
