@@ -183,6 +183,15 @@ export const providers = pgTable(
     providerUpdatedAt: ts("provider_updated_at"),
     // "staged" (imported, hidden) or "published" (visible), etc.
     status: text("status", { enum: PROVIDER_STATUSES }).notNull().default("published"),
+    /**
+     * Where the listing comes from: "manual" (created by staff / the provider) or "engine" (created and kept up to
+     * date by the website sync from the Intelligence DB, see apps/admin/src/lib/website-sync.ts).
+     */
+    dataSource: text("data_source", { enum: ["manual", "engine"] }).notNull().default("manual"),
+    /** The Intelligence DB company (core.companies.id) this listing mirrors; unique, null for manual listings. */
+    engineCompanyId: text("engine_company_id").unique(),
+    /** Last time the website sync wrote this listing. */
+    engineSyncedAt: ts("engine_synced_at"),
     // Spread: adds the createdAt and updatedAt columns defined above.
     ...timestamps,
   },

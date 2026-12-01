@@ -64,7 +64,7 @@ import { toggleSavedProvider } from "@/lib/saved-actions";
 // Provider queries: RFI count, market-wide stats, the provider itself, and similar providers.
 import { countRfisForProvider, getEcosystemStats, getProviderBySlug, getSimilarProviders } from "@fundhub/db/queries";
 // Formatting helpers: euros, numbers, signed percentages ("+12%"), fee ranges, and a name's initials ("AD").
-import { formatEur, formatNumber, formatPercent, formatPriceRange, initials } from "@fundhub/core/format";
+import { formatEur, formatNumber, formatPercent, formatPriceRange, hasPrice, initials, perQuarter } from "@fundhub/core/format";
 // getCategory(slug) looks up one category; TAXONOMY is the full list of eight.
 import { getCategory, TAXONOMY } from "@fundhub/core/taxonomy";
 
@@ -138,7 +138,7 @@ export default async function ProviderPage({ params }: Props) {
 
   // Rows for the "Key facts" box: icon component, label and display value ("—" when unknown).
   const facts = [
-    { icon: Users, label: "Headcount (RCS)", value: formatNumber(p.headcount) },
+    { icon: Users, label: "Headcount (RCS)", value: p.headcount > 0 ? formatNumber(p.headcount) : "—" },
     { icon: Building2, label: category.mandatesLabel, value: formatNumber(p.mandates) },
     { icon: Calendar, label: "Founded", value: p.foundedYear ?? "—" },
     { icon: MapPin, label: "Headquarters", value: p.headquarters },
@@ -214,14 +214,14 @@ export default async function ProviderPage({ params }: Props) {
             <p className="text-[10px] font-medium uppercase tracking-wide text-slate-400">Empirical Price Range</p>
             <p className="tnum text-2xl font-semibold text-ink">
               {formatPriceRange(p.priceMin, p.priceMax)}
-              <span className="text-sm font-normal text-slate-400">/qtr</span>
+              <span className="text-sm font-normal text-slate-400">{perQuarter(p.priceMin, p.priceMax)}</span>
             </p>
-            <p className="text-xs text-slate-500">
+            {hasPrice(p.priceMin, p.priceMax) && <p className="text-xs text-slate-500">
               Midpoint <span className="tnum">{formatEur(mid)}</span> ·{" "}
               <span className={vsMarket < 0 ? "font-medium text-emerald-700" : "font-medium text-ink"}>
                 {formatPercent(vsMarket)} vs market
               </span>
-            </p>
+            </p>}
           </div>
           <div className="flex gap-2">
             {/* Save button. `action={toggleSavedProvider}` makes the form call that server action; the hidden
@@ -448,7 +448,7 @@ export default async function ProviderPage({ params }: Props) {
                     <Link href={`/providers/${s.slug}`} className="group block">
                       <p className="text-sm font-medium text-ink group-hover:underline">{s.name}</p>
                       <p className="text-xs text-slate-500 tnum">
-                        {formatPriceRange(s.priceMin, s.priceMax)}/qtr · {s.rating.toFixed(1)}★
+                        {formatPriceRange(s.priceMin, s.priceMax)}{perQuarter(s.priceMin, s.priceMax)} · {s.rating.toFixed(1)}★
                       </p>
                     </Link>
                   </li>

@@ -54,7 +54,7 @@ import { Stars } from "@/components/stars";
 // Database queries: overall stats, providers per category, fee benchmarks, best-rated providers, articles.
 import { getCategoryCounts, getEcosystemStats, getFeeBenchmarks, getTopRatedProviders, listPublishedPosts } from "@fundhub/db/queries";
 // Formatting helpers: euros ("€2,500"), plain numbers ("1,234"), and a fee range ("€1,000 – €2,000").
-import { formatEur, formatNumber, formatPriceRange } from "@fundhub/core/format";
+import { formatEur, formatNumber, formatPriceRange, perQuarter } from "@fundhub/core/format";
 // ADVISORY_SERVICES: the list of advisory offers (id, label, description) shared with the request forms.
 import { ADVISORY_SERVICES } from "@fundhub/core/request-options";
 // TAXONOMY: the eight service categories with their slug, label, icon and summary.
@@ -438,7 +438,7 @@ export default async function HomePage() {
                         <Stars score={p.rating} />
                         <span className="tnum text-xs font-medium">{p.rating.toFixed(1)}</span>
                       </span>
-                      <span className="tnum text-[11px] text-slate-500">{formatPriceRange(p.priceMin, p.priceMax)}/qtr</span>
+                      <span className="tnum text-[11px] text-slate-500">{formatPriceRange(p.priceMin, p.priceMax)}{perQuarter(p.priceMin, p.priceMax)}</span>
                     </span>
                   </Link>
                 </li>

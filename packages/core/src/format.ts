@@ -40,7 +40,11 @@ export const formatNumber = (n: number) => num.format(n);
  * @param max  type `number` — upper bound in euros.
  * @returns `string`, built with a template string: each `${…}` is replaced by the value inside it.
  */
-export const formatPriceRange = (min: number, max: number) => `${formatEur(min)} – ${formatEur(max)}`;
+export const formatPriceRange = (min: number, max: number) => (hasPrice(min, max) ? `${formatEur(min)} – ${formatEur(max)}` : "Fees on request");
+/** Kind: function. Does a listing have a fee range? (Listings created from the Intelligence DB have 0 – 0 until known.) */
+export const hasPrice = (min: number, max: number) => min > 0 || max > 0;
+/** Kind: function. "/qtr" after a fee range, nothing when the fees are unknown. */
+export const perQuarter = (min: number, max: number) => (hasPrice(min, max) ? "/qtr" : "");
 
 /**
  * Kind: function. Formats a change as a whole-number percentage with a sign, e.g. 12.4 → "+12%", -3 → "-3%".

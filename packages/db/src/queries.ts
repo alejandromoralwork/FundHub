@@ -420,7 +420,7 @@ export async function getEcosystemStats(): Promise<EcosystemStats> {
         // (sum of no rows is NULL). `::int` casts the result to a whole number.
         verified: sql<number>`coalesce(sum(case when ${providers.verified} then 1 else 0 end), 0)::int`,
         // Average of each provider's mid-point fee ((min + max) / 2). Dividing by 2.0, not 2, keeps decimals.
-        avgMid: sql<number>`coalesce(avg((${providers.priceMin} + ${providers.priceMax}) / 2.0), 0)`,
+        avgMid: sql<number>`coalesce(avg((${providers.priceMin} + ${providers.priceMax}) / 2.0) filter (where ${providers.priceMax} > 0), 0)`,
       })
       .from(providers)
       .where(published),
@@ -464,9 +464,9 @@ export async function getFeeBenchmarks(): Promise<CategoryBenchmark[]> {
     .select({
       category: providers.category,
       providers: count(),
-      lowestMin: sql<number>`min(${providers.priceMin})`,
-      avgMin: sql<number>`avg(${providers.priceMin})`,
-      avgMax: sql<number>`avg(${providers.priceMax})`,
+      lowestMin: sql<number>`min(${providers.priceMin}) filter (where ${providers.priceMax} > 0)`,
+      avgMin: sql<number>`avg(${providers.priceMin}) filter (where ${providers.priceMax} > 0)`,
+      avgMax: sql<number>`avg(${providers.priceMax}) filter (where ${providers.priceMax} > 0)`,
       highestMax: sql<number>`max(${providers.priceMax})`,
       avgRating: sql<number>`avg(${providers.rating})`,
     })
@@ -501,9 +501,9 @@ export async function getFeeBenchmarksByType() {
     .select({
       type: providers.providerType,
       providers: count(),
-      avgMin: sql<number>`avg(${providers.priceMin})`,
-      avgMax: sql<number>`avg(${providers.priceMax})`,
-      avgHeadcount: sql<number>`avg(${providers.headcount})`,
+      avgMin: sql<number>`avg(${providers.priceMin}) filter (where ${providers.priceMax} > 0)`,
+      avgMax: sql<number>`avg(${providers.priceMax}) filter (where ${providers.priceMax} > 0)`,
+      avgHeadcount: sql<number>`avg(${providers.headcount}) filter (where ${providers.headcount} > 0)`,
     })
     .from(providers)
     .where(published)

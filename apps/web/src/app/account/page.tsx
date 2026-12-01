@@ -32,7 +32,7 @@ import { BadgeCheck, BarChart3, Bookmark, Building2, Clock, ExternalLink, LogOut
 // Turns a category code into its display label.
 import { categoryLabel } from "@fundhub/core/taxonomy";
 // Formats a min/max fee pair as "€x – €y".
-import { formatPriceRange } from "@fundhub/core/format";
+import { formatPriceRange, perQuarter } from "@fundhub/core/format";
 // Database queries for this user's shortlist, company claims and reviews.
 import { getSavedProviders, getUserClaims, getUserReviews } from "@fundhub/db/account-queries";
 // Database query: a short list (id + name) of all providers, used for the claim form's dropdown.
@@ -240,7 +240,7 @@ export default async function AccountPage() {
                       <span className="text-xs text-slate-500">{categoryLabel(p.category)}</span>
                     </span>
                     <span className="shrink-0 text-right text-xs text-slate-500 tnum">
-                      {formatPriceRange(p.priceMin, p.priceMax)}/qtr
+                      {formatPriceRange(p.priceMin, p.priceMax)}{perQuarter(p.priceMin, p.priceMax)}
                       {/* `.toFixed(1)` turns a number into text with one decimal place, e.g. 4.25 -> "4.3". */}
                       <span className="block">{p.rating.toFixed(1)} ★</span>
                     </span>

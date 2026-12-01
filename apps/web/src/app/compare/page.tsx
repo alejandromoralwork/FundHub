@@ -160,12 +160,12 @@ export default async function ComparatorPage({ searchParams }: Props) {
   // How the matched set's average fee midpoint compares to the whole market.
   // `.reduce((sum, p) => ..., 0)` walks through the results, starting at 0, adding each provider's midpoint
   // fee ((min + max) / 2); dividing by the count gives the average. With no results it is simply 0.
-  const matchedMid = results.length
-    ? results.reduce((sum, p) => sum + (p.priceMin + p.priceMax) / 2, 0) / results.length
-    : 0;
+  // Only listings with a known fee range count (Intelligence-DB listings have none yet).
+  const priced = results.filter((p) => p.priceMax > 0);
+  const matchedMid = priced.length ? priced.reduce((sum, p) => sum + (p.priceMin + p.priceMax) / 2, 0) / priced.length : 0;
   // Percentage difference from the market average: e.g. matched 9,000 vs market 10,000 gives -10%.
   // Only computed when both numbers exist (avoids dividing by zero); otherwise 0.
-  const deviation = stats.marketAvgMidpoint && results.length ? (matchedMid / stats.marketAvgMidpoint - 1) * 100 : 0;
+  const deviation = stats.marketAvgMidpoint && priced.length ? (matchedMid / stats.marketAvgMidpoint - 1) * 100 : 0;
 
   // The outer `<>...</>` is a fragment: it returns several sibling blocks without a wrapping HTML tag.
   return (
