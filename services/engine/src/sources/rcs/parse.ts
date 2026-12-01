@@ -76,6 +76,12 @@ export function parseFilings(lines: string[]): RcsFilingRow[] {
 const RCS_LINE_RE = /^[A-Z]\s?\d{1,7}$/;
 /** Kind: constant. The header label just below the RCS number (2026 portal: "Registered headquarters"). */
 const HQ_RE = /^(registered )?(headquarters|office)$|^si[èe]ge (social|statutaire)$/i;
+/**
+ * Kind: constant. Header line of a Luxembourg BRANCH of a foreign company: LBR shows "Luxembourg subsidiary(ies) of
+ * <parent>" (French: "Succursale(s) luxembourgeoise(s) de <parent>") instead of a name + "Registered headquarters"
+ * (the branch address is in the "Subsidiary(ies)" tab, not on the filings tab).
+ */
+export const BRANCH_RE = /^(?:luxembourg (?:subsidiary|subsidiaries|branch|branches)(?:\((?:ies|es)\))? of|succursales?(?:\(s\))? luxembourgeoises?(?:\(s\))? de)\s+(.+)$/i;
 
 /**
  * Kind: function. The RCS number in an LBR URL (…/consult-company/B100554?tab=deposit), or null.
@@ -108,24 +114,36 @@ export function parseRcsText(text: string, externalId: string): ParsedRecord {
   // The RCS number is the nearest RCS-looking line above the header label; the name is the line above it.
   let r = h - 1;
   while (r >= 0 && h - r <= 4 && !RCS_LINE_RE.test(top[r])) r--;
+  // A branch of a foreign company: "Luxembourg subsidiary(ies) of <parent>", then the RCS number (no headquarters line).
+  let branchOf: string | null = null;
+  let nameIdx = r - 1;
+  let anchor = h;
   if (h < 2 || r < 1 || !RCS_LINE_RE.test(top[r])) {
-    if (RCS_NOT_FOUND_RE.test(text)) return { source: "rcs", externalId, state: "not_found", scope: externalId[0], facts: {}, identifiers: [], names: [] };
-    throw new RcsPageError(`Unrecognised RCS page for ${externalId} (no company header)`);
+    const b = top.findIndex((l) => BRANCH_RE.test(l));
+    const rb = b >= 0 ? top.findIndex((l, i) => i > b && i - b <= 4 && RCS_LINE_RE.test(l)) : -1;
+    if (b < 0 || rb < 0) {
+      if (RCS_NOT_FOUND_RE.test(text)) return { source: "rcs", externalId, state: "not_found", scope: externalId[0], facts: {}, identifiers: [], names: [] };
+      throw new RcsPageError(`Unrecognised RCS page for ${externalId} (no company header)`);
+    }
+    branchOf = top[b].match(BRANCH_RE)![1].trim();
+    nameIdx = b;
+    r = rb;
+    anchor = rb;
   }
 
   const rcsNumber = normalizeRcs(top[r]) ?? normalizeRcs(externalId);
-  const name = top[r - 1];
-  // Address lines run from after the header label to "Registration date".
-  const regIdx = top.findIndex((l, idx) => idx > h && /^registration date$/i.test(l));
-  const addressLines = top.slice(h + 1, regIdx > h ? regIdx : h + 3);
+  const name = branchOf ? `${branchOf} (Luxembourg branch)` : top[nameIdx];
+  // Address lines run from after the header label to "Registration date" (a branch's address is not on this tab).
+  const regIdx = top.findIndex((l, idx) => idx > anchor && /^registration date$/i.test(l));
+  const addressLines = branchOf ? [] : top.slice(h + 1, regIdx > h ? regIdx : h + 3);
   const lastFiling = text.match(/Date of last filing\s*:\s*(\d{2}\/\d{2}\/\d{4})/i);
 
   // Status is read from the header part only (name … legal form), where LBR shows it.
-  const header = top.slice(r - 1, regIdx > 0 ? regIdx + 4 : h + 8).join(" \n");
+  const header = top.slice(nameIdx, regIdx > 0 ? regIdx + 4 : anchor + 8).join(" \n");
   const status = /struck off|deregistered|radi[ée]e/i.test(header) ? "struck_off" : /liquidation/i.test(header) ? "in_liquidation" : "active";
 
   const filingsStart = lines.findIndex((l) => /^consult the filing$/i.test(l));
-  const filings = parseFilings(filingsStart >= 0 ? lines.slice(filingsStart + 1) : lines.slice(h));
+  const filings = parseFilings(filingsStart >= 0 ? lines.slice(filingsStart + 1) : lines.slice(anchor));
 
   return {
     source: "rcs",
@@ -143,9 +161,11 @@ export function parseRcsText(text: string, externalId: string): ParsedRecord {
       status,
       rcsLastFilingDate: dmyToIso(lastFiling?.[1]),
       rcsFilingCount: filings.length,
+      // A Luxembourg branch: its foreign head office (as LBR names it).
+      ...(branchOf ? { branchOf } : {}),
     },
     identifiers: rcsNumber ? [{ scheme: "rcs", value: rcsNumber }] : [],
-    names: [{ name, kind: "legal", validFrom: null }],
+    names: [{ name, kind: "legal", validFrom: null }, ...(branchOf ? [{ name: top[nameIdx], kind: "trade" as const, validFrom: null }] : [])],
     filings,
   };
 }

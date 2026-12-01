@@ -124,6 +124,19 @@ test("resolve: same name + same postcode but a different LEI is another entity (
   assert.equal(r3.method, "new"); // two candidates at that place now: not unique, so a new entity + review
 });
 
+test("rcs: a Luxembourg branch of a foreign company (no registered office line) is parsed", () => {
+  const p = parseRcsText(fx("rcs-branch-B301228.txt").toString("utf8"), "B301228");
+  assert.equal(p.state, "found");
+  assert.equal(p.facts.rcsNumber, "B301228");
+  assert.equal(p.facts.name, "Eurizon Capital SGR S.p.A. (Luxembourg branch)");
+  assert.equal(p.facts.branchOf, "Eurizon Capital SGR S.p.A.");
+  assert.equal(p.facts.legalForm, "Società per azioni");
+  assert.equal(p.facts.registrationDate, "2025-11-04");
+  assert.equal(p.facts.address, null);
+  assert.ok((p.filings?.length ?? 0) >= 5);
+  assert.ok(p.names.some((n) => n.kind === "trade" && /^Luxembourg subsidiary\(ies\) of Eurizon/.test(n.name)));
+});
+
 test("diff: a new filing on the next capture is exactly one new_filing event", () => {
   const before = rcs();
   const after = rcs();
