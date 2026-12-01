@@ -99,6 +99,25 @@ const badge = () => {
   chrome.action.setBadgeText({ text: docs ? String(docs) : "" });
 };
 
+// ---------------------------------------------------------------- per-tab run state (chrome.storage.session)
+const tabKey = (sender) => (sender && sender.tab && sender.tab.id != null ? "tab:" + sender.tab.id : null);
+/** Ids of the open tabs whose autopilot is on (stale entries of closed tabs are dropped). */
+async function autopilotTabs() {
+  const all = await chrome.storage.session.get(null);
+  const open = new Set((await chrome.tabs.query({})).map((t) => t.id));
+  const ids = [];
+  for (const [k, v] of Object.entries(all)) {
+    if (!k.startsWith("tab:")) continue;
+    const id = Number(k.slice(4));
+    if (!open.has(id)) chrome.storage.session.remove(k);
+    else if (v && v.autopilot && v.autopilot.on) ids.push(id);
+  }
+  return ids;
+}
+chrome.tabs.onRemoved.addListener((id) => chrome.storage.session.remove("tab:" + id));
+// 0.9.1: the run state moved from chrome.storage.local (shared by all tabs) to per-tab session state.
+chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads"]));
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
     try {
@@ -123,6 +142,30 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           return reply(await call(`/claim?filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}`));
         case "stats":
           return reply(await call("/stats"));
+        // Per-tab run state (autopilot, document-run resume, reload counter): each window runs on its own.
+        case "tab-get": {
+          const k = tabKey(sender);
+          return reply({ ok: true, state: k ? (await chrome.storage.session.get(k))[k] || {} : {} });
+        }
+        case "tab-set": {
+          const k = tabKey(sender);
+          if (!k) return reply({ ok: false, error: "not a tab" });
+          const state = { ...((await chrome.storage.session.get(k))[k] || {}), ...msg.patch };
+          for (const [f, v] of Object.entries(msg.patch || {})) if (v === null) delete state[f];
+          await chrome.storage.session.set({ [k]: state });
+          return reply({ ok: true });
+        }
+        case "autopilot-tabs":
+          return reply({ ok: true, n: (await autopilotTabs()).length });
+        case "autopilot-stop-all": {
+          for (const id of await autopilotTabs()) if (!sender.tab || id !== sender.tab.id) chrome.tabs.sendMessage(id, { type: "autopilot-stop", reason: msg.reason }).catch(() => {});
+          return reply({ ok: true });
+        }
+        // LBR's access limit met in one window: the engine stops the others (their next /claim says "paused").
+        case "limit":
+          return reply(await call("/limit", { reason: msg.reason || "" }));
+        case "limit-clear":
+          return reply(await call("/limit/clear", {}));
         case "engine-info": {
           const { base, token } = await engine();
           return reply({ ok: true, base, hasToken: !!token });

@@ -19,7 +19,17 @@
   const FILING_RE = /\bL\d{9}\b/;
   const ICON = chrome.runtime.getURL("icons/icon32.png");
 
-  const settings = { enabled: true, autoDocs: false, keepLocalCopy: false, minimized: false, filter: "", sweepMode: false, autopilot: null };
+  const settings = { enabled: true, autoDocs: false, keepLocalCopy: false, minimized: false, filter: "", sweepMode: false };
+  /**
+   * This tab's own run state (autopilot, document-run resume marker, reload counter), kept by bg.js per tab in
+   * chrome.storage.session: several windows / tabs can each run the autopilot without sharing counters or resumes.
+   */
+  let tab = {};
+  const tabSet = (patch) => {
+    tab = { ...tab, ...patch };
+    return send({ type: "tab-set", patch });
+  };
+  const tabReady = new Promise((r) => chrome.runtime.sendMessage({ type: "tab-get" }, (v) => r(v && v.ok ? v.state || {} : {}))).then((v) => (tab = v));
   let lastKey = "";
   let apiData = [];
   let lastClick = { filing: null, at: 0 };
@@ -62,10 +72,11 @@
    */
   async function recoverByReload(why) {
     const key = rcsOfPage() || location.pathname;
-    const { reloads } = await chrome.storage.local.get({ reloads: null });
+    await tabReady;
+    const reloads = tab.reloads;
     const prev = reloads && reloads.key === key && Date.now() - reloads.at < 15 * 60_000 ? reloads.n : 0;
     if (prev >= RELOAD_MAX) return false;
-    await chrome.storage.local.set({ reloads: { key, n: prev + 1, at: Date.now() } });
+    await tabSet({ reloads: { key, n: prev + 1, at: Date.now() } });
     ui.note = `↻ ${why} — reloading the page (${prev + 1}/${RELOAD_MAX}), the run continues by itself…`;
     render();
     await sleep(1000);
@@ -269,6 +280,10 @@
     root.getElementById("stop")?.addEventListener("click", () => bulk && ((bulk.stop = true), (bulk.userStop = true)));
     root.getElementById("apStart")?.addEventListener("click", autopilotStart);
     root.getElementById("apStop")?.addEventListener("click", () => autopilotStop("Stopped by you."));
+    root.getElementById("apStopAll")?.addEventListener("click", async () => {
+      if (autopilotOn()) await autopilotStop("Stopped by you (all windows).");
+      await send({ type: "autopilot-stop-all", reason: "Stopped by you (all windows)." });
+    });
     root.getElementById("sweepGo")?.addEventListener("click", (e) => {
       e.preventDefault();
       send({ type: "open-sweep", item: sx });
@@ -322,12 +337,14 @@
 
   async function refresh() {
     const rcs = rcsOfPage();
-    const [q, st, co, sw] = await Promise.all([
+    const [q, st, co, sw, at] = await Promise.all([
       send({ type: "queue", n: 6, filter: settings.filter, current: rcsOfPage() }),
       send({ type: "stats" }),
       rcs ? send({ type: "company", rcs }) : Promise.resolve(null),
       settings.sweepMode ? send({ type: "sweep", n: 3 }) : Promise.resolve(null),
+      send({ type: "autopilot-tabs" }),
     ]);
+    ui.apTabs = (at && at.n) || 0; // tabs of this browser profile running the autopilot (this one included)
     ui.sweepNext = (sw && sw.next) || [];
     ui.sweepError = sw && !sw.ok ? sw.error : null;
     // A sweep search that LBR answered with a company page (exact match) instead of a results list.
@@ -640,7 +657,7 @@
     bulk = { total: todo.size, done: 0, stop: false, userStop: false, waitingFor: null, resolve: () => {} };
     // Remember the run: if the page is refreshed (or you come back later), it resumes by itself and skips what
     // is already saved. Only "Stop" or finishing forgets it.
-    await chrome.storage.local.set({ bulkResume: { rcs, at: Date.now() } });
+    await tabSet({ bulkResume: { rcs, at: Date.now() } });
     let misses = 0;
     let outcome = "done";
     render();
@@ -729,7 +746,7 @@
     if (outcome === "done" && todo.size && !bulk.stop) ui.note = `${todo.size} documents were not found on the filings pages (list changed?). Save the page again, then retry.`;
     const finished = bulk && !bulk.stop && bulk.done >= bulk.total;
     if (bulk && bulk.userStop) outcome = "stopped";
-    if (finished || (bulk && bulk.userStop)) await chrome.storage.local.remove("bulkResume");
+    if (finished || (bulk && bulk.userStop)) await tabSet({ bulkResume: null });
     bulk = null;
     await refresh();
     return outcome;
@@ -739,7 +756,8 @@
   async function maybeResumeBulk() {
     const rcs = rcsOfPage();
     if (!rcs || bulk) return;
-    const { bulkResume } = await chrome.storage.local.get("bulkResume");
+    await tabReady;
+    const bulkResume = tab.bulkResume;
     if (!bulkResume || bulkResume.rcs !== rcs || Date.now() - bulkResume.at > 12 * 3600_000) return;
     ui.toast = '<span class="ok">↻ Resuming document saving where it stopped…</span>';
     return saveAllDocuments();
@@ -750,7 +768,9 @@
   // pause, then open the next company of the work list. A hung certificate check, a document that never comes or a
   // page that never loads gets a page reload (RELOAD_MAX per company) and the run continues. It stops on LBR's
   // access limit, after AUTOPILOT_MAX companies, after 3 failures in a row, or when the list is empty.
-  // State lives in chrome.storage.local (settings.autopilot), so it survives the page loads it causes.
+  // State lives in this tab's state (tab.autopilot, see tabSet), so it survives the page loads it causes and
+  // each window runs its own autopilot. The engine hands each window a different company (/claim), spaces the
+  // windows' page opens, and stops every window when one of them meets LBR's access limit.
   const AUTOPILOT_MAX = 100; // companies per run
   const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
   const AUTOPILOT_PAGE_TIMEOUT_MS = 60_000; // a company page that never becomes savable is reloaded, then counts as a failure
@@ -759,26 +779,26 @@
   let apNextAt = 0;
   let apBusy = false;
   let apWatchdog = null;
-  const autopilotOn = () => !!(settings.autopilot && settings.autopilot.on);
-  const apSave = (patch) => {
-    settings.autopilot = { ...(settings.autopilot || {}), ...patch };
-    return chrome.storage.local.set({ autopilot: settings.autopilot });
-  };
+  const autopilotOn = () => !!(tab.autopilot && tab.autopilot.on);
+  const apSave = (patch) => tabSet({ autopilot: { ...(tab.autopilot || {}), ...patch } });
+  const LIMIT_STOP = "LBR shows its access limit (quota). Wait a while, then press Start again.";
 
   function autopilotCard() {
-    const ap = settings.autopilot || {};
+    const ap = tab.autopilot || {};
     if (!autopilotOn())
-      return `<div class="card"><div class="row"><b>Autopilot</b><button class="btn" id="apStart">▶ Start</button></div>
+      return `<div class="card"><div class="row"><b>Autopilot</b><span><button class="btn" id="apStart">▶ Start</button>${ui.apTabs > 0 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(ui.apTabs)})</button>` : ""}</span></div>
         <div class="muted">Saves each company and its key documents, then opens the next one by itself (max ${AUTOPILOT_MAX} per run). Waits through LBR's certificate check; stops on LBR's access limit.</div>
         ${ap.reason ? `<div class="muted">Last run: ${esc(ap.count || 0)} companies — ${esc(ap.reason)}</div>` : ""}</div>`;
     const secs = apNextAt ? Math.max(0, Math.round((apNextAt - Date.now()) / 1000)) : 0;
     const what = bulk ? "saving documents…" : apNextAt ? `next company in ${secs} s` : "saving this company…";
-    return `<div class="card"><div class="row"><b>Autopilot ● running</b><button class="btn ghost" id="apStop">⏸ Stop</button></div>
-      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}</div></div>`;
+    const others = Math.max(0, (ui.apTabs || 0) - 1);
+    return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${others ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(others + 1)})</button>` : ""}</span></div>
+      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${others ? ` · ${esc(others)} other tab${others === 1 ? "" : "s"} running` : ""}</div></div>`;
   }
 
   async function autopilotStart() {
     await apSave({ on: true, count: 0, max: AUTOPILOT_MAX, fails: 0, startedAt: Date.now(), reason: "" });
+    send({ type: "limit-clear" }); // you start again: the engine's "LBR access limit" stop is lifted for all windows
     render();
     if (pageKind() === "company") {
       armWatchdog();
@@ -794,6 +814,7 @@
     apNextAt = 0;
     if (bulk) (bulk.stop = true), (bulk.userStop = true);
     await apSave({ on: false, reason });
+    if (reason === LIMIT_STOP) send({ type: "limit", reason }); // the quota is per account: stop the other windows too
     toast(`<span class="warn">Autopilot stopped — ${esc(reason)}</span>`);
   }
 
@@ -802,7 +823,7 @@
     clearTimeout(apWatchdog);
     apWatchdog = setTimeout(async () => {
       if (!autopilotOn() || apBusy || bulk || apNextAt) return;
-      if (limitOnScreen()) return autopilotStop("LBR shows its access limit (quota). Wait a while, then press Start again.");
+      if (limitOnScreen()) return autopilotStop(LIMIT_STOP);
       // Hung check, or a page that never finished loading: scroll first (often enough), else reload (the run
       // continues after it).
       await nudgePage();
@@ -819,7 +840,7 @@
   }
 
   async function autopilotFailed(rcs, why) {
-    const fails = ((settings.autopilot && settings.autopilot.fails) || 0) + 1;
+    const fails = ((tab.autopilot && tab.autopilot.fails) || 0) + 1;
     await apSave({ fails });
     if (fails >= 3) return autopilotStop(`3 companies in a row failed (last: ${rcs || "?"}, ${why}).`);
     if (rcs) await send({ type: "skip", rcs }); // so the work list moves on
@@ -828,21 +849,22 @@
 
   /** After the page was saved: documents, then the next company. */
   async function autopilotStep(r) {
+    await tabReady;
     if (!autopilotOn() || apBusy) return;
     apBusy = true;
     clearTimeout(apWatchdog);
     try {
       if (!(await passCheck()))
-        return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check stayed stuck, even after reloading the page.");
+        return autopilotStop(limitOnScreen() ? LIMIT_STOP : "LBR's certificate check stayed stuck, even after reloading the page.");
       if (!r || !r.ok) return autopilotFailed(rcsOfPage(), (r && r.error) || "not saved");
       let outcome = "nothing";
       if (ui.company && ui.company.docs_wanted !== false && ui.company.with_docs > ui.company.docs_saved) outcome = await saveAllDocuments();
       if (!autopilotOn() || outcome === "reloading") return; // stopped meanwhile / the page reloads and continues
-      if (outcome === "blocked") return autopilotStop(limitOnScreen() ? "LBR shows its access limit (quota). Wait a while, then press Start again." : "LBR's certificate check stayed stuck, even after reloading the page.");
+      if (outcome === "blocked") return autopilotStop(limitOnScreen() ? LIMIT_STOP : "LBR's certificate check stayed stuck, even after reloading the page.");
       if (outcome === "error") return autopilotFailed(rcsOfPage(), "documents did not arrive");
-      const count = ((settings.autopilot && settings.autopilot.count) || 0) + 1;
+      const count = ((tab.autopilot && tab.autopilot.count) || 0) + 1;
       await apSave({ count, fails: 0 });
-      if (count >= ((settings.autopilot && settings.autopilot.max) || AUTOPILOT_MAX)) return autopilotStop(`reached ${count} companies (one run). Press Start for more.`);
+      if (count >= ((tab.autopilot && tab.autopilot.max) || AUTOPILOT_MAX)) return autopilotStop(`reached ${count} companies (one run). Press Start for more.`);
       await autopilotWaitThenNext();
     } finally {
       apBusy = false;
@@ -868,16 +890,29 @@
     await refresh();
     // Claimed on the server: another window running the autopilot never gets the same company.
     const c = await send({ type: "claim", filter: settings.filter, current: rcsOfPage() });
+    if (c && c.ok && c.paused) return autopilotStop(c.paused); // another window met LBR's access limit
     const rcs = c && c.ok ? c.rcs : (ui.next.find((x) => x.rcs !== rcsOfPage()) || {}).rcs; // older engine: no /claim
     if (!rcs) return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
+    // The engine spaces the windows' page opens (a few seconds apart), so five windows never hit LBR at once.
+    if (c && c.waitMs > 0) {
+      ui.note = `Next company in ${Math.round(c.waitMs / 1000)} s (other windows are opening pages)…`;
+      render();
+      await sleep(c.waitMs);
+      ui.note = "";
+      if (!autopilotOn()) return;
+    }
     await send({ type: "open-here", rcs });
   }
 
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
   if (pageKind() === "company")
-    chrome.storage.local.get({ autopilot: null }, (v) => {
-      if (v.autopilot && v.autopilot.on) armWatchdog();
+    tabReady.then(() => {
+      if (autopilotOn()) armWatchdog();
     });
+  // "Stop all" pressed in another tab / window (bg.js relays it).
+  chrome.runtime.onMessage.addListener((m) => {
+    if (m && m.type === "autopilot-stop" && autopilotOn()) autopilotStop(m.reason || "Stopped from another window.");
+  });
 
   schedule();
 })();

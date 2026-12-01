@@ -499,6 +499,12 @@ export async function startCaptureServer() {
     held.delete(rcs);
     return false;
   };
+  // Several windows: their page opens are spaced CLAIM_GAP_MS apart (LBR sees a steady pace, not bursts), and
+  // LBR's access limit met in one window stops all of them (it is per account) until someone presses Start again.
+  const CLAIM_GAP_MS = Math.max(0, Number(process.env.CLAIM_GAP_MS ?? 3000));
+  let nextSlot = 0;
+  let limit: { reason: string; until: number } | null = null;
+  const LIMIT_PAUSE_MS = 30 * 60_000;
   const server = createServer(async (req, res) => {
     try {
       const origin = req.headers.origin;
@@ -527,11 +533,29 @@ export async function startCaptureServer() {
       }
       // The autopilot's next company (extension 0.9.0+): picked and held in one step (no await in between).
       if (req.method === "GET" && url.pathname === "/claim") {
+        if (limit && limit.until > Date.now()) return reply(200, { ok: true, rcs: null, paused: limit.reason });
         const current = normalizeRcs(url.searchParams.get("current"));
         const items = await queue(10, url.searchParams.get("filter") ?? "");
         const pick = items.find((q) => q.rcs !== current && !isHeld(q.rcs)) ?? null;
-        if (pick) hold(pick.rcs);
-        return reply(200, { ok: true, rcs: pick?.rcs ?? null, item: pick });
+        let waitMs = 0;
+        if (pick) {
+          hold(pick.rcs);
+          const now = Date.now();
+          const slot = Math.max(now, nextSlot);
+          nextSlot = slot + CLAIM_GAP_MS;
+          waitMs = slot - now;
+        }
+        return reply(200, { ok: true, rcs: pick?.rcs ?? null, item: pick, waitMs });
+      }
+      if (req.method === "POST" && url.pathname === "/limit") {
+        await readJson<{ reason?: string }>(req);
+        limit = { reason: "another window met LBR's access limit (quota). Wait a while, then press Start again.", until: Date.now() + LIMIT_PAUSE_MS };
+        console.log("⛔ LBR access limit met in a window: every autopilot stops (30 min, or until Start is pressed)");
+        return reply(200, { ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/limit/clear") {
+        limit = null;
+        return reply(200, { ok: true });
       }
       // Capture rounds ("loops"): status, register, control.
       if (req.method === "GET" && url.pathname === "/round") return reply(200, { ok: true, round: await roundInfo() });
