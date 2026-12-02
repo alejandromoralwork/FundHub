@@ -29,7 +29,13 @@
     tab = { ...tab, ...patch };
     return send({ type: "tab-set", patch });
   };
-  const tabReady = new Promise((r) => chrome.runtime.sendMessage({ type: "tab-get" }, (v) => r(v && v.ok ? v.state || {} : {}))).then((v) => (tab = v));
+  const tabReady = new Promise((r) => chrome.runtime.sendMessage({ type: "tab-get" }, (v) => r(v && v.ok ? v.state || {} : {}))).then(async (v) => {
+    tab = v;
+    // This tab's id for the engine's coordination of several windows (kept across page loads of the tab).
+    if (!tab.iid) await tabSet({ iid: (crypto.randomUUID && crypto.randomUUID()) || String(Math.random()).slice(2) });
+    return tab;
+  });
+  const owner = () => tab.iid || "";
   let lastKey = "";
   let apiData = [];
   let lastClick = { filing: null, at: 0 };
@@ -337,10 +343,11 @@
 
   async function refresh() {
     const rcs = rcsOfPage();
+    await tabReady;
     const [q, st, co, sw, at] = await Promise.all([
-      send({ type: "queue", n: 6, filter: settings.filter, current: rcsOfPage() }),
+      send({ type: "queue", n: 6, filter: settings.filter, owner: owner() }),
       send({ type: "stats" }),
-      rcs ? send({ type: "company", rcs }) : Promise.resolve(null),
+      rcs ? send({ type: "company", rcs, owner: owner() }) : Promise.resolve(null),
       settings.sweepMode ? send({ type: "sweep", n: 3 }) : Promise.resolve(null),
       send({ type: "autopilot-tabs" }),
     ]);
@@ -359,6 +366,8 @@
     ui.round = q.round || null;
     ui.stats = st.stats || null;
     ui.company = co && co.company ? co.company : null;
+    ui.heldByOther = !!(co && co.heldByOther); // another window works on this company
+    ui.windows = q.windows || 0; // windows working, all browsers / profiles (engine's count)
     render();
   }
 
@@ -778,7 +787,7 @@
   // State lives in this tab's state (tab.autopilot, see tabSet), so it survives the page loads it causes and
   // each window runs its own autopilot. The engine hands each window a different company (/claim), spaces the
   // windows' page opens, and stops every window when one of them meets LBR's access limit.
-  const AUTOPILOT_MAX = 100; // companies per run
+  const AUTOPILOT_MAX = 300; // companies per run (per window)
   const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
   const AUTOPILOT_PAGE_TIMEOUT_MS = 60_000; // a company page that never becomes savable is reloaded, then counts as a failure
   let apTimer = null;
@@ -800,7 +809,7 @@
     const what = bulk ? "saving documents…" : apNextAt ? `next company in ${secs} s` : "saving this company…";
     const others = Math.max(0, (ui.apTabs || 0) - 1);
     return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${others ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(others + 1)})</button>` : ""}</span></div>
-      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${others ? ` · ${esc(others)} other tab${others === 1 ? "" : "s"} running` : ""}</div></div>`;
+      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${ui.windows > 1 ? ` · ${esc(ui.windows)} windows working` : others ? ` · ${esc(others)} other tab${others === 1 ? "" : "s"} running` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
   }
 
   async function autopilotStart() {
@@ -846,12 +855,37 @@
     }, AUTOPILOT_PAGE_TIMEOUT_MS);
   }
 
+  /**
+   * A company could not be done: skip it and go on with another. Several failures in a row usually mean LBR or
+   * the connection has a moment: pause (2 min after 3, 10 min after 6), then continue. Stops only after 12 in a
+   * row (then something is really wrong: logged out of LBR, certificate missing…).
+   */
   async function autopilotFailed(rcs, why) {
     const fails = ((tab.autopilot && tab.autopilot.fails) || 0) + 1;
     await apSave({ fails });
-    if (fails >= 3) return autopilotStop(`3 companies in a row failed (last: ${rcs || "?"}, ${why}).`);
+    if (fails >= 12) return autopilotStop(`12 companies in a row failed (last: ${rcs || "?"}, ${why}). Check LBR in this tab, then press Start.`);
     if (rcs) await send({ type: "skip", rcs }); // so the work list moves on
+    if (fails % 3 === 0) {
+      const mins = fails >= 6 ? 10 : 2;
+      ui.note = `${fails} companies in a row failed (last: ${rcs || "?"}, ${why}) — pausing ${mins} min, then continuing with other companies.`;
+      return autopilotWaitThenNext(mins * 60_000);
+    }
+    ui.note = `Skipped ${rcs || "this company"} (${why}) — going on with another one.`;
     await autopilotWaitThenNext();
+  }
+
+  /** The engine did not answer (VM restarting, network): wait and try the same thing again — never counts as a failure. */
+  const ENGINE_DOWN = ["offline", "down", "timeout"];
+  let engineRetries = 0;
+  function retryLater(what, fn) {
+    engineRetries++;
+    const secs = Math.min(300, 10 * 2 ** Math.min(engineRetries - 1, 5));
+    ui.note = `FundHub engine not reachable — ${what} again in ${secs} s (the run continues by itself).`;
+    render();
+    clearTimeout(apTimer);
+    apTimer = setTimeout(() => {
+      if (autopilotOn()) fn();
+    }, secs * 1000);
   }
 
   /** After the page was saved: documents, then the next company. */
@@ -863,7 +897,18 @@
     try {
       if (!(await passCheck()))
         return autopilotStop(limitOnScreen() ? LIMIT_STOP : "LBR's certificate check stayed stuck, even after reloading the page.");
+      if (r && !r.ok && ENGINE_DOWN.includes(r.code))
+        return retryLater("saving this page", async () => {
+          lastKey = "";
+          if (!(await maybeCapture(true))) armWatchdog();
+        });
       if (!r || !r.ok) return autopilotFailed(rcsOfPage(), (r && r.error) || "not saved");
+      engineRetries = 0;
+      // Another window works on this company (two landed on it, or the engine restarted): leave it to that one.
+      if (ui.heldByOther) {
+        ui.note = "Another window is working on this company — moving on to another one.";
+        return autopilotWaitThenNext(1500);
+      }
       let outcome = "nothing";
       if (ui.company && ui.company.docs_wanted !== false && ui.company.with_docs > ui.company.docs_saved) outcome = await saveAllDocuments();
       if (!autopilotOn() || outcome === "reloading") return; // stopped meanwhile / the page reloads and continues
@@ -878,9 +923,9 @@
     }
   }
 
-  async function autopilotWaitThenNext() {
+  async function autopilotWaitThenNext(ms = 0) {
     const [a, b] = AUTOPILOT_PAUSE_MS;
-    apNextAt = Date.now() + a + Math.random() * (b - a);
+    apNextAt = Date.now() + (ms || a + Math.random() * (b - a));
     clearInterval(apTick);
     apTick = setInterval(render, 1000);
     render();
@@ -892,14 +937,27 @@
     }, apNextAt - Date.now());
   }
 
+  let emptyTries = 0;
   async function autopilotNext() {
     if (!autopilotOn()) return;
     await refresh();
     // Claimed on the server: another window running the autopilot never gets the same company.
-    const c = await send({ type: "claim", filter: settings.filter, current: rcsOfPage() });
-    if (c && c.ok && c.paused) return autopilotStop(c.paused); // another window met LBR's access limit
-    const rcs = c && c.ok ? c.rcs : (ui.next.find((x) => x.rcs !== rcsOfPage()) || {}).rcs; // older engine: no /claim
-    if (!rcs) return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
+    const c = await send({ type: "claim", filter: settings.filter, current: rcsOfPage(), owner: owner() });
+    if (!autopilotOn()) return;
+    // Engine not answering: wait and ask again. Never guess from the local list (that is how windows collided).
+    if (!c || !c.ok) return c && c.code === "token" ? autopilotStop(c.error) : retryLater("asking for the next company", autopilotNext);
+    engineRetries = 0;
+    if (c.paused) return autopilotStop(c.paused); // another window met LBR's access limit
+    const rcs = c.rcs;
+    if (!rcs) {
+      // Nothing free right now (the other windows hold the rest): wait, the list frees up as they finish.
+      if (++emptyTries <= 5) {
+        ui.note = `No free company right now (other windows have them) — asking again in 60 s (${emptyTries}/5).`;
+        return autopilotWaitThenNext(60_000);
+      }
+      return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
+    }
+    emptyTries = 0;
     // The engine spaces the windows' page opens (a few seconds apart), so five windows never hit LBR at once.
     if (c && c.waitMs > 0) {
       ui.note = `Next company in ${Math.round(c.waitMs / 1000)} s (other windows are opening pages)…`;
@@ -910,6 +968,25 @@
     }
     await send({ type: "open-here", rcs });
   }
+
+  // Heartbeat: while a company page is open, tell the engine every 45 s (keeps this window's hold; a closed tab
+  // frees its company within 3 min). If another window holds it (e.g. after an engine restart both came back to
+  // the same company), the autopilot leaves it: a running document run stops and the run goes on elsewhere.
+  setInterval(async () => {
+    const rcs = rcsOfPage();
+    if (!rcs) return;
+    await tabReady;
+    const h = await send({ type: "hold", rcs, owner: owner() });
+    if (!h || !h.ok) return;
+    if (typeof h.windows === "number") ui.windows = h.windows;
+    if (!h.mine && autopilotOn() && !ui.heldByOther) {
+      ui.heldByOther = true;
+      ui.note = "Another window is working on this company — leaving it to that one.";
+      if (bulk) bulk.stop = true; // autopilotStep then moves on
+      else if (!apBusy && !apNextAt) autopilotWaitThenNext(1500);
+      render();
+    }
+  }, 45_000);
 
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
   if (pageKind() === "company")

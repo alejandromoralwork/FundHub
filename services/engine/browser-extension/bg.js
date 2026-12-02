@@ -137,9 +137,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "next":
           return reply(await call("/next"));
         case "queue":
-          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}`));
+          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&owner=${encodeURIComponent(msg.owner || "")}`));
         case "claim":
-          return reply(await call(`/claim?filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}`));
+          return reply(await call(`/claim?filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}&owner=${encodeURIComponent(msg.owner || "")}`));
+        // Heartbeat of a tab with a company open (several windows: who works on which company).
+        case "hold":
+          return reply(await call("/hold", { rcs: msg.rcs, owner: msg.owner || "" }));
         case "stats":
           return reply(await call("/stats"));
         // Per-tab run state (autopilot, document-run resume, reload counter): each window runs on its own.
@@ -171,7 +174,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           return reply({ ok: true, base, hasToken: !!token });
         }
         case "company":
-          return reply(await call("/company?rcs=" + encodeURIComponent(msg.rcs)));
+          return reply(await call("/company?rcs=" + encodeURIComponent(msg.rcs) + "&owner=" + encodeURIComponent(msg.owner || "")));
         case "skip":
           return reply(await call("/skip", { rcs: msg.rcs }));
         // Capture rounds ("loops"): status, register, control.
