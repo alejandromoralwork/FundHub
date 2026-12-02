@@ -101,19 +101,6 @@ const badge = () => {
 
 // ---------------------------------------------------------------- per-tab run state (chrome.storage.session)
 const tabKey = (sender) => (sender && sender.tab && sender.tab.id != null ? "tab:" + sender.tab.id : null);
-/** Ids of the open tabs whose autopilot is on (stale entries of closed tabs are dropped). */
-async function autopilotTabs() {
-  const all = await chrome.storage.session.get(null);
-  const open = new Set((await chrome.tabs.query({})).map((t) => t.id));
-  const ids = [];
-  for (const [k, v] of Object.entries(all)) {
-    if (!k.startsWith("tab:")) continue;
-    const id = Number(k.slice(4));
-    if (!open.has(id)) chrome.storage.session.remove(k);
-    else if (v && v.autopilot && v.autopilot.on) ids.push(id);
-  }
-  return ids;
-}
 chrome.tabs.onRemoved.addListener((id) => chrome.storage.session.remove("tab:" + id));
 // 0.9.1: the run state moved from chrome.storage.local (shared by all tabs) to per-tab session state.
 chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads"]));
@@ -137,12 +124,18 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "next":
           return reply(await call("/next"));
         case "queue":
-          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&owner=${encodeURIComponent(msg.owner || "")}`));
-        case "claim":
-          return reply(await call(`/claim?filter=${encodeURIComponent(msg.filter || "")}&current=${encodeURIComponent(msg.current || "")}&owner=${encodeURIComponent(msg.owner || "")}`));
-        // Heartbeat of a tab with a company open (several windows: who works on which company).
-        case "hold":
-          return reply(await call("/hold", { rcs: msg.rcs, owner: msg.owner || "" }));
+          return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&id=${encodeURIComponent(msg.id || "")}`));
+        // Coordination of the instances by the engine (see services/engine/src/coordinator.ts).
+        case "coord-beat":
+          return reply(await call("/coord/beat", { id: msg.id, rcs: msg.rcs || null, state: msg.state || "", filter: msg.filter || "" }));
+        case "coord-next":
+          return reply(await call("/coord/next", { id: msg.id, done: msg.done || null, filter: msg.filter || "" }));
+        case "coord-leave":
+          return reply(await call("/coord/leave", { id: msg.id }));
+        case "coord-stop":
+          return reply(await call("/coord/stop", { reason: msg.reason || "" }));
+        case "coord-resume":
+          return reply(await call("/coord/resume", {}));
         case "stats":
           return reply(await call("/stats"));
         // Per-tab run state (autopilot, document-run resume, reload counter): each window runs on its own.
@@ -158,23 +151,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           await chrome.storage.session.set({ [k]: state });
           return reply({ ok: true });
         }
-        case "autopilot-tabs":
-          return reply({ ok: true, n: (await autopilotTabs()).length });
-        case "autopilot-stop-all": {
-          for (const id of await autopilotTabs()) if (!sender.tab || id !== sender.tab.id) chrome.tabs.sendMessage(id, { type: "autopilot-stop", reason: msg.reason }).catch(() => {});
-          return reply({ ok: true });
-        }
-        // LBR's access limit met in one window: the engine stops the others (their next /claim says "paused").
-        case "limit":
-          return reply(await call("/limit", { reason: msg.reason || "" }));
-        case "limit-clear":
-          return reply(await call("/limit/clear", {}));
         case "engine-info": {
           const { base, token } = await engine();
           return reply({ ok: true, base, hasToken: !!token });
         }
         case "company":
-          return reply(await call("/company?rcs=" + encodeURIComponent(msg.rcs) + "&owner=" + encodeURIComponent(msg.owner || "")));
+          return reply(await call("/company?rcs=" + encodeURIComponent(msg.rcs)));
         case "skip":
           return reply(await call("/skip", { rcs: msg.rcs }));
         // Capture rounds ("loops"): status, register, control.
@@ -231,8 +213,8 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (command !== "open-next") return;
   try {
     const { filter } = await chrome.storage.local.get({ filter: "" });
-    const r = await call(`/claim?filter=${encodeURIComponent(filter)}`);
-    if (r.rcs) await openCompany(r.rcs);
+    const r = await call(`/queue?n=1&filter=${encodeURIComponent(filter)}`);
+    if (r.items && r.items[0]) await openCompany(r.items[0].rcs);
   } catch (_) {
     /* engine not running: the popup shows it */
   }

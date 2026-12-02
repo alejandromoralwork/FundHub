@@ -286,9 +286,10 @@
     root.getElementById("stop")?.addEventListener("click", () => bulk && ((bulk.stop = true), (bulk.userStop = true)));
     root.getElementById("apStart")?.addEventListener("click", autopilotStart);
     root.getElementById("apStop")?.addEventListener("click", () => autopilotStop("Stopped by you."));
+    // Stop every instance (all windows, all browsers): the engine tells them on their next check-in (≤ 10 s).
     root.getElementById("apStopAll")?.addEventListener("click", async () => {
+      await send({ type: "coord-stop", reason: "Stopped by you (all windows)." });
       if (autopilotOn()) await autopilotStop("Stopped by you (all windows).");
-      await send({ type: "autopilot-stop-all", reason: "Stopped by you (all windows)." });
     });
     root.getElementById("sweepGo")?.addEventListener("click", (e) => {
       e.preventDefault();
@@ -344,14 +345,12 @@
   async function refresh() {
     const rcs = rcsOfPage();
     await tabReady;
-    const [q, st, co, sw, at] = await Promise.all([
-      send({ type: "queue", n: 6, filter: settings.filter, owner: owner() }),
+    const [q, st, co, sw] = await Promise.all([
+      send({ type: "queue", n: 6, filter: settings.filter, id: owner() }),
       send({ type: "stats" }),
-      rcs ? send({ type: "company", rcs, owner: owner() }) : Promise.resolve(null),
+      rcs ? send({ type: "company", rcs }) : Promise.resolve(null),
       settings.sweepMode ? send({ type: "sweep", n: 3 }) : Promise.resolve(null),
-      send({ type: "autopilot-tabs" }),
     ]);
-    ui.apTabs = (at && at.n) || 0; // tabs of this browser profile running the autopilot (this one included)
     ui.sweepNext = (sw && sw.next) || [];
     ui.sweepError = sw && !sw.ok ? sw.error : null;
     // A sweep search that LBR answered with a company page (exact match) instead of a results list.
@@ -366,8 +365,7 @@
     ui.round = q.round || null;
     ui.stats = st.stats || null;
     ui.company = co && co.company ? co.company : null;
-    ui.heldByOther = !!(co && co.heldByOther); // another window works on this company
-    ui.windows = q.windows || 0; // windows working, all browsers / profiles (engine's count)
+    if (typeof q.instances === "number") ui.instances = q.instances; // instances running (all windows / browsers)
     render();
   }
 
@@ -784,9 +782,10 @@
   // pause, then open the next company of the work list. A hung certificate check, a document that never comes or a
   // page that never loads gets a page reload (RELOAD_MAX per company) and the run continues. It stops on LBR's
   // access limit, after AUTOPILOT_MAX companies, after 3 failures in a row, or when the list is empty.
-  // State lives in this tab's state (tab.autopilot, see tabSet), so it survives the page loads it causes and
-  // each window runs its own autopilot. The engine hands each window a different company (/claim), spaces the
-  // windows' page opens, and stops every window when one of them meets LBR's access limit.
+  // State lives in this tab's state (tab.autopilot, see tabSet), so it survives the page loads it causes.
+  // Several instances (tabs / windows / browsers) are coordinated by the engine: each checks in every 10 s
+  // (beat), asks the engine for its next company (coord-next: one no other instance has), and the engine can
+  // stop them all (Stop all, LBR's access limit). See services/engine/src/coordinator.ts.
   const AUTOPILOT_MAX = 300; // companies per run (per window)
   const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
   const AUTOPILOT_PAGE_TIMEOUT_MS = 60_000; // a company page that never becomes savable is reloaded, then counts as a failure
@@ -802,19 +801,20 @@
   function autopilotCard() {
     const ap = tab.autopilot || {};
     if (!autopilotOn())
-      return `<div class="card"><div class="row"><b>Autopilot</b><span><button class="btn" id="apStart">▶ Start</button>${ui.apTabs > 0 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(ui.apTabs)})</button>` : ""}</span></div>
+      return `<div class="card"><div class="row"><b>Autopilot</b><span><button class="btn" id="apStart">▶ Start</button>${ui.instances > 0 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(ui.instances)})</button>` : ""}</span></div>
         <div class="muted">Saves each company and its key documents, then opens the next one by itself (max ${AUTOPILOT_MAX} per run). Waits through LBR's certificate check; stops on LBR's access limit.</div>
         ${ap.reason ? `<div class="muted">Last run: ${esc(ap.count || 0)} companies — ${esc(ap.reason)}</div>` : ""}</div>`;
     const secs = apNextAt ? Math.max(0, Math.round((apNextAt - Date.now()) / 1000)) : 0;
     const what = bulk ? "saving documents…" : apNextAt ? `next company in ${secs} s` : "saving this company…";
-    const others = Math.max(0, (ui.apTabs || 0) - 1);
-    return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${others ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(others + 1)})</button>` : ""}</span></div>
-      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${ui.windows > 1 ? ` · ${esc(ui.windows)} windows working` : others ? ` · ${esc(others)} other tab${others === 1 ? "" : "s"} running` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
+    const n = ui.instances || 0;
+    return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${n > 1 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(n)})</button>` : ""}</span></div>
+      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${n > 1 ? ` · ${esc(n)} instances running` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
   }
 
   async function autopilotStart() {
     await apSave({ on: true, count: 0, max: AUTOPILOT_MAX, fails: 0, startedAt: Date.now(), reason: "" });
-    send({ type: "limit-clear" }); // you start again: the engine's "LBR access limit" stop is lifted for all windows
+    await send({ type: "coord-resume" }); // Start lifts an engine-wide stop (Stop all / access limit) for every instance
+    beat();
     render();
     if (pageKind() === "company") {
       armWatchdog();
@@ -823,14 +823,16 @@
     } else await autopilotNext();
   }
 
-  async function autopilotStop(reason) {
+  async function autopilotStop(reason, fromEngine = false) {
     clearTimeout(apTimer);
     clearInterval(apTick);
     clearTimeout(apWatchdog);
     apNextAt = 0;
     if (bulk) (bulk.stop = true), (bulk.userStop = true);
     await apSave({ on: false, reason });
-    if (reason === LIMIT_STOP) send({ type: "limit", reason }); // the quota is per account: stop the other windows too
+    // The quota is per account: LBR's access limit in one instance stops them all (through the engine).
+    if (reason === LIMIT_STOP && !fromEngine) send({ type: "coord-stop", reason: "another window met LBR's access limit (quota). Wait a while, then press Start again." });
+    send({ type: "coord-leave", id: owner() }); // this instance's company is free again
     toast(`<span class="warn">Autopilot stopped — ${esc(reason)}</span>`);
   }
 
@@ -904,7 +906,8 @@
         });
       if (!r || !r.ok) return autopilotFailed(rcsOfPage(), (r && r.error) || "not saved");
       engineRetries = 0;
-      // Another window works on this company (two landed on it, or the engine restarted): leave it to that one.
+      // Another instance works on this company (two landed on it, or the engine restarted): leave it to that one.
+      await beat();
       if (ui.heldByOther) {
         ui.note = "Another window is working on this company — moving on to another one.";
         return autopilotWaitThenNext(1500);
@@ -938,65 +941,67 @@
   }
 
   let emptyTries = 0;
+  /** Asks the engine (the coordinator) for the next company: one that no other instance has. */
   async function autopilotNext() {
     if (!autopilotOn()) return;
-    await refresh();
-    // Claimed on the server: another window running the autopilot never gets the same company.
-    const c = await send({ type: "claim", filter: settings.filter, current: rcsOfPage(), owner: owner() });
+    await tabReady;
+    const c = await send({ type: "coord-next", id: owner(), done: rcsOfPage(), filter: settings.filter });
     if (!autopilotOn()) return;
-    // Engine not answering: wait and ask again. Never guess from the local list (that is how windows collided).
+    // Engine not answering: wait and ask again (never guess a company locally).
     if (!c || !c.ok) return c && c.code === "token" ? autopilotStop(c.error) : retryLater("asking for the next company", autopilotNext);
     engineRetries = 0;
-    if (c.paused) return autopilotStop(c.paused); // another window met LBR's access limit
-    const rcs = c.rcs;
-    if (!rcs) {
-      // Nothing free right now (the other windows hold the rest): wait, the list frees up as they finish.
+    if (c.stop) return autopilotStop(c.stop, true);
+    if (typeof c.instances === "number") ui.instances = c.instances;
+    if (!c.rcs) {
+      // Nothing free right now (the other instances have the rest): wait, the list frees up as they finish.
       if (++emptyTries <= 5) {
-        ui.note = `No free company right now (other windows have them) — asking again in 60 s (${emptyTries}/5).`;
+        ui.note = `No free company right now (other instances have them) — asking again in 60 s (${emptyTries}/5).`;
         return autopilotWaitThenNext(60_000);
       }
       return autopilotStop(ui.round ? "the round is complete." : "the work list is empty.");
     }
     emptyTries = 0;
-    // The engine spaces the windows' page opens (a few seconds apart), so five windows never hit LBR at once.
-    if (c && c.waitMs > 0) {
-      ui.note = `Next company in ${Math.round(c.waitMs / 1000)} s (other windows are opening pages)…`;
+    // The engine spaces the page opens of all instances (a few seconds apart): LBR sees a steady pace.
+    if (c.waitMs > 0) {
+      ui.note = `Next company in ${Math.round(c.waitMs / 1000)} s (other instances are opening pages)…`;
       render();
       await sleep(c.waitMs);
       ui.note = "";
       if (!autopilotOn()) return;
     }
-    await send({ type: "open-here", rcs });
+    await send({ type: "open-here", rcs: c.rcs });
   }
 
-  // Heartbeat: while a company page is open, tell the engine every 45 s (keeps this window's hold; a closed tab
-  // frees its company within 3 min). If another window holds it (e.g. after an engine restart both came back to
-  // the same company), the autopilot leaves it: a running document run stops and the run goes on elsewhere.
-  setInterval(async () => {
-    const rcs = rcsOfPage();
-    if (!rcs) return;
+  /**
+   * Check-in with the engine every 10 s while the autopilot runs: "I am this instance, my page shows company X".
+   * The engine answers whether X is ours (else another instance has it: leave it to that one), whether every
+   * instance must stop (Stop all / LBR's access limit), and how many instances run.
+   */
+  async function beat() {
     await tabReady;
-    const h = await send({ type: "hold", rcs, owner: owner() });
-    if (!h || !h.ok) return;
-    if (typeof h.windows === "number") ui.windows = h.windows;
-    if (!h.mine && autopilotOn() && !ui.heldByOther) {
+    if (!autopilotOn()) return;
+    const rcs = rcsOfPage();
+    const state = bulk ? "documents" : apNextAt ? "waiting" : "working";
+    const b = await send({ type: "coord-beat", id: owner(), rcs, state, filter: settings.filter });
+    if (!b || !b.ok) return; // engine unreachable: the run's own calls retry
+    if (typeof b.instances === "number") ui.instances = b.instances;
+    if (b.stop) return autopilotStop(b.stop, true);
+    if (rcs && !b.mine && !ui.heldByOther) {
       ui.heldByOther = true;
-      ui.note = "Another window is working on this company — leaving it to that one.";
+      ui.note = "Another instance is working on this company — leaving it to that one.";
       if (bulk) bulk.stop = true; // autopilotStep then moves on
       else if (!apBusy && !apNextAt) autopilotWaitThenNext(1500);
       render();
     }
-  }, 45_000);
+  }
+  setInterval(beat, 10_000);
+  beat();
 
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
   if (pageKind() === "company")
     tabReady.then(() => {
       if (autopilotOn()) armWatchdog();
     });
-  // "Stop all" pressed in another tab / window (bg.js relays it).
-  chrome.runtime.onMessage.addListener((m) => {
-    if (m && m.type === "autopilot-stop" && autopilotOn()) autopilotStop(m.reason || "Stopped from another window.");
-  });
 
   schedule();
 })();

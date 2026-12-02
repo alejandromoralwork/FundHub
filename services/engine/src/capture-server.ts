@@ -17,7 +17,7 @@
  * TYPESCRIPT YOU WILL SEE HERE: node:http server, JSON bodies, CORS / Private Network Access headers.
  */
 
-import { Holds } from "./capture-holds";
+import { Coordinator } from "./coordinator";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -485,16 +485,14 @@ export async function startCaptureServer() {
   const dir = resolve(cfg.rcs.capturesDir);
   const blobs = makeBlobStore(cfg.storage);
   const skip = new Set<string>();
-  // Several browser windows can run the autopilot at once: who works on which company (see capture-holds.ts).
-  // Each window sends its `owner` id; the work list of every window leaves the others' companies out.
-  const holds = new Holds();
-  const ownerOf = (u: URL) => (u.searchParams.get("owner") ?? "").slice(0, 64);
-  // Several windows: their page opens are spaced CLAIM_GAP_MS apart (LBR sees a steady pace, not bursts), and
-  // LBR's access limit met in one window stops all of them (it is per account) until someone presses Start again.
+  // The server coordinates the extension instances (see coordinator.ts): each checks in every ~10 s, asks
+  // /coord/next for its company, and is told when another instance has the company on its page.
+  const coord = new Coordinator();
+  // Page opens of all instances are spaced CLAIM_GAP_MS apart (LBR sees a steady pace, not bursts).
   const CLAIM_GAP_MS = Math.max(0, Number(process.env.CLAIM_GAP_MS ?? 3000));
   let nextSlot = 0;
-  let limit: { reason: string; until: number } | null = null;
-  const LIMIT_PAUSE_MS = 30 * 60_000;
+  const STOP_MS = 30 * 60_000;
+  const idOf = (v: unknown) => String(v ?? "").slice(0, 64);
   const server = createServer(async (req, res) => {
     try {
       const origin = req.headers.origin;
@@ -505,9 +503,9 @@ export async function startCaptureServer() {
       if (!authorized(req)) return reply(401, { ok: false, error: "unauthorized: set the engine token in the extension popup (Connection)" });
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${CAPTURE_PORT}`);
       // The work list: the active round's pending companies, or (no round) the not-yet-captured companies.
-      // `owner`: the asking window — its own companies stay listed for it, the other windows' ones are left out.
-      const queue = async (n: number, filter = "", owner = "") => {
-        const busy = holds.busy(owner);
+      // `id`: the asking instance — the other instances' companies are left out of its list.
+      const queue = async (n: number, filter = "", id = "") => {
+        const busy = coord.taken(id);
         const items = (await activeRound()) ? await nextItems(n + busy.size) : await nextCompanies(new Set([...skip, ...busy]), n, filter);
         return items.filter((q) => !busy.has(q.rcs)).slice(0, n);
       };
@@ -519,35 +517,59 @@ export async function startCaptureServer() {
       // Richer data for the extension popup / panel.
       if (req.method === "GET" && url.pathname === "/queue") {
         const n = Math.min(50, Number(url.searchParams.get("n")) || 10);
-        return reply(200, { ok: true, round: await roundInfo(), items: await queue(n, url.searchParams.get("filter") ?? "", ownerOf(url)), windows: holds.owners() });
+        return reply(200, { ok: true, round: await roundInfo(), items: await queue(n, url.searchParams.get("filter") ?? "", idOf(url.searchParams.get("id"))), instances: coord.live().length });
       }
-      // The autopilot's next company (extension 0.9.0+): picked and held in one step (no await in between).
-      if (req.method === "GET" && url.pathname === "/claim") {
-        if (limit && limit.until > Date.now()) return reply(200, { ok: true, rcs: null, paused: limit.reason });
-        const current = normalizeRcs(url.searchParams.get("current"));
-        const owner = ownerOf(url);
-        const items = await queue(30, url.searchParams.get("filter") ?? "", owner);
-        // Picked and held in one synchronous step (no await in between): two windows never get the same company.
-        const rcs = holds.claim(items.map((q) => q.rcs), owner, current);
-        const pick = items.find((q) => q.rcs === rcs) ?? null;
+      // ---- coordination of the extension instances (extension 0.11+)
+      // Check-in, every ~10 s: who I am, which company my page shows. Answer: is it mine, stop?, how many run.
+      if (req.method === "POST" && url.pathname === "/coord/beat") {
+        const b = await readJson<{ id?: string; rcs?: string | null; state?: string; filter?: string }>(req);
+        const id = idOf(b.id);
+        if (!id) return reply(400, { ok: false, error: "id required" });
+        const { mine } = coord.beat(id, normalizeRcs(b.rcs ?? null), { state: String(b.state ?? "").slice(0, 20), filter: String(b.filter ?? "").slice(0, 40) });
+        return reply(200, { ok: true, mine, stop: coord.stopped(), instances: coord.live().length });
+      }
+      // "I am done with `done` (or gave up on it): what next?" The server picks a company no instance has.
+      if (req.method === "POST" && url.pathname === "/coord/next") {
+        const b = await readJson<{ id?: string; done?: string | null; filter?: string }>(req);
+        const id = idOf(b.id);
+        if (!id) return reply(400, { ok: false, error: "id required" });
+        const stop = coord.stopped();
+        if (stop) return reply(200, { ok: true, rcs: null, stop });
+        const items = await queue(30, String(b.filter ?? ""), id);
+        const rcs = coord.next(id, items.map((q) => q.rcs), normalizeRcs(b.done ?? null)); // synchronous pick
         let waitMs = 0;
-        if (pick) {
+        if (rcs) {
           const now = Date.now();
           const slot = Math.max(now, nextSlot);
           nextSlot = slot + CLAIM_GAP_MS;
           waitMs = slot - now;
         }
-        return reply(200, { ok: true, rcs: pick?.rcs ?? null, item: pick, waitMs });
+        return reply(200, { ok: true, rcs, waitMs, instances: coord.live().length });
       }
-      if (req.method === "POST" && url.pathname === "/limit") {
-        await readJson<{ reason?: string }>(req);
-        limit = { reason: "another window met LBR's access limit (quota). Wait a while, then press Start again.", until: Date.now() + LIMIT_PAUSE_MS };
-        console.log("⛔ LBR access limit met in a window: every autopilot stops (30 min, or until Start is pressed)");
+      // The instance stopped its autopilot: its company is free.
+      if (req.method === "POST" && url.pathname === "/coord/leave") {
+        const b = await readJson<{ id?: string }>(req);
+        coord.leave(idOf(b.id));
         return reply(200, { ok: true });
       }
-      if (req.method === "POST" && url.pathname === "/limit/clear") {
-        limit = null;
+      // Stop every instance (Stop all, or LBR's access limit met in one of them: the quota is per account).
+      if (req.method === "POST" && url.pathname === "/coord/stop") {
+        const b = await readJson<{ reason?: string }>(req);
+        const reason = String(b.reason ?? "").slice(0, 200) || "stopped from another window.";
+        coord.stopAll(reason, STOP_MS);
+        console.log(`⛔ all instances stop: ${reason}`);
         return reply(200, { ok: true });
+      }
+      // Start pressed in any instance: lifts the stop for all.
+      if (req.method === "POST" && url.pathname === "/coord/resume") {
+        await readJson(req);
+        coord.resume();
+        return reply(200, { ok: true });
+      }
+      // The instances running now (popup / console).
+      if (req.method === "GET" && url.pathname === "/coord") {
+        const t = Date.now();
+        return reply(200, { ok: true, stop: coord.stopped(), instances: coord.live().map((i) => ({ ...i, seenAgoS: Math.round((t - i.lastSeen) / 1000) })) });
       }
       // Capture rounds ("loops"): status, register, control.
       if (req.method === "GET" && url.pathname === "/round") return reply(200, { ok: true, round: await roundInfo() });
@@ -591,15 +613,7 @@ export async function startCaptureServer() {
       if (req.method === "GET" && url.pathname === "/stats") return reply(200, { ok: true, stats: await captureStats() });
       if (req.method === "GET" && url.pathname === "/company") {
         const rcs = normalizeRcs(url.searchParams.get("rcs"));
-        const mine = holds.touch(rcs, ownerOf(url)); // a window has this company open
-        return reply(200, { ok: !!rcs, company: rcs ? await companyStatus(rcs) : null, heldByOther: !mine });
-      }
-      // Heartbeat of a window with a company open (every ~45 s): keeps its hold; tells it when another window has it.
-      if (req.method === "POST" && url.pathname === "/hold") {
-        const b = await readJson<{ rcs?: string; owner?: string }>(req);
-        const rcs = normalizeRcs(b.rcs ?? null);
-        const mine = holds.touch(rcs, String(b.owner ?? "").slice(0, 64));
-        return reply(200, { ok: true, mine, windows: holds.owners() });
+        return reply(200, { ok: !!rcs, company: rcs ? await companyStatus(rcs) : null });
       }
       if (req.method === "POST" && url.pathname === "/capture") {
         const body = await readJson<CaptureBody>(req);
@@ -615,7 +629,6 @@ export async function startCaptureServer() {
         // Which filings of a company are known and which already have their document (for "save all documents").
         const rcs = normalizeRcs(url.searchParams.get("rcs"));
         if (!rcs) return reply(400, { ok: false, error: "rcs required" });
-        holds.touch(rcs, ownerOf(url)); // "Save all documents" is running on it
         const rows = (
           await db.execute<{ filing_number: string; has_documents: boolean; saved: boolean; wanted: boolean }>(sql`
             select f.filing_number, f.has_documents, f.document_sha256 is not null as saved, ${filingDocumentSql("f")} as wanted
@@ -632,7 +645,6 @@ export async function startCaptureServer() {
           ? { url: url.searchParams.get("url") ?? "", contentType: "application/pdf", bytes: await readRaw(req), filingNumber: url.searchParams.get("filing") || null, rcs: url.searchParams.get("rcs") || null }
           : await readJson<DocumentBody>(req);
         if (!(body?.data || body?.bytes?.length) || !body.url?.startsWith(ALLOWED_ORIGIN)) return reply(400, { ok: false, error: "Not an LBR document" });
-        holds.touch(normalizeRcs(body.rcs ?? null));
         const out = await storeDocument(body, blobs);
         let path = "";
         try {
