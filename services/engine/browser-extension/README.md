@@ -215,6 +215,7 @@ Run the autopilot in as many tabs, windows or browsers as you like. **The engine
   - Engine down: the instance waits and retries.
   - A company failing: it's skipped. After 3 failures in a row the instance pauses 2 min, after 6 it pauses 10 min, and it stops after 12.
   - Nothing free: it asks again every minute, up to 5 times.
+- **Certificate check in background tabs (0.11.1):** the check often completes only in the visible tab. When a background tab is stuck on it, the extension makes that tab the active tab of its window, one tab per window at a time. The next waiting tab gets its turn when the check clears, or after 25 s. The window itself is never focused or raised. A minimized window stays minimized, so its tabs can't be shown.
 - **See the instances:** `GET /coord` on the engine lists the running instances, their company, their state and when each was last seen.
 
 ### Skipped companies and missing documents (0.8.9)

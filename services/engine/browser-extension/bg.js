@@ -101,7 +101,52 @@ const badge = () => {
 
 // ---------------------------------------------------------------- per-tab run state (chrome.storage.session)
 const tabKey = (sender) => (sender && sender.tab && sender.tab.id != null ? "tab:" + sender.tab.id : null);
-chrome.tabs.onRemoved.addListener((id) => chrome.storage.session.remove("tab:" + id));
+// ---------------------------------------------------------------- tab turns for LBR's certificate check
+// The check often completes only in the visible tab. Tabs stuck on it in the background queue up per window;
+// one at a time is made the active tab of its window (the window is never focused / raised), until its check
+// clears (focus-done) or FOCUS_TURN_MS passes; then the next one. Tabs re-ask every 3 s while still stuck.
+const FOCUS_TURN_MS = 25_000;
+const turns = new Map(); // windowId → { holder: tabId | null, since: ms, queue: tabId[] }
+async function nextTurn(windowId) {
+  const w = turns.get(windowId);
+  if (!w || (w.holder != null && Date.now() - w.since < FOCUS_TURN_MS)) return;
+  w.holder = null;
+  while (w.queue.length) {
+    const id = w.queue.shift();
+    try {
+      await chrome.tabs.update(id, { active: true });
+      w.holder = id;
+      w.since = Date.now();
+      setTimeout(() => nextTurn(windowId), FOCUS_TURN_MS + 500);
+      return;
+    } catch (_) {
+      /* tab closed: try the next one */
+    }
+  }
+}
+function needFocus(tab) {
+  const w = turns.get(tab.windowId) || { holder: null, since: 0, queue: [] };
+  turns.set(tab.windowId, w);
+  if (w.holder !== tab.id && !w.queue.includes(tab.id)) w.queue.push(tab.id);
+  nextTurn(tab.windowId);
+}
+function focusDone(tab) {
+  const w = turns.get(tab.windowId);
+  if (!w) return;
+  w.queue = w.queue.filter((id) => id !== tab.id);
+  if (w.holder === tab.id) {
+    w.holder = null;
+    nextTurn(tab.windowId);
+  }
+}
+chrome.tabs.onRemoved.addListener((id, info) => {
+  chrome.storage.session.remove("tab:" + id);
+  const w = turns.get(info.windowId);
+  if (w) {
+    w.queue = w.queue.filter((t) => t !== id);
+    if (w.holder === id) (w.holder = null), nextTurn(info.windowId);
+  }
+});
 // 0.9.1: the run state moved from chrome.storage.local (shared by all tabs) to per-tab session state.
 chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads"]));
 
@@ -126,6 +171,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "queue":
           return reply(await call(`/queue?n=${msg.n || 10}&filter=${encodeURIComponent(msg.filter || "")}&id=${encodeURIComponent(msg.id || "")}`));
         // Coordination of the instances by the engine (see services/engine/src/coordinator.ts).
+        case "need-focus":
+          if (sender.tab) needFocus(sender.tab);
+          return reply({ ok: true });
+        case "focus-done":
+          if (sender.tab) focusDone(sender.tab);
+          return reply({ ok: true });
         case "coord-beat":
           return reply(await call("/coord/beat", { id: msg.id, rcs: msg.rcs || null, state: msg.state || "", filter: msg.filter || "" }));
         case "coord-next":

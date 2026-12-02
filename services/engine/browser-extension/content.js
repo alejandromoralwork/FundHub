@@ -997,6 +997,21 @@
   setInterval(beat, 10_000);
   beat();
 
+  // LBR's certificate check often only completes in the visible tab. When this tab is in the background and the
+  // check is on screen, ask bg.js to bring it to the front of its window (one tab per window at a time; the
+  // next waiting tab gets its turn when this check clears or after 25 s). Never focuses the window itself.
+  let focusAsked = false;
+  setInterval(() => {
+    const stuck = (autopilotOn() || !!bulk) && checkOnScreen() && !limitOnScreen();
+    if (stuck && document.hidden) {
+      send({ type: "need-focus" });
+      focusAsked = true;
+    } else if (focusAsked && !stuck) {
+      send({ type: "focus-done" });
+      focusAsked = false;
+    }
+  }, 3000);
+
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
   if (pageKind() === "company")
     tabReady.then(() => {
