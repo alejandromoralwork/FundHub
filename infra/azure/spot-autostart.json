@@ -1,0 +1,147 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Spot VM auto-start. Two Logic Apps (Consumption): 'spot-autostart' checks the VMs every few minutes and starts any that is deallocated (a Spot eviction); 'spot-start-now' starts them all when its private URL is opened. Both use their own managed identity. After deploying, give each Logic App the role 'Virtual Machine Contributor' on each VM (VM > Access control (IAM)). To keep a VM stopped on purpose, disable 'spot-autostart'."
+  },
+  "parameters": {
+    "vmIds": {
+      "type": "array",
+      "metadata": { "description": "Resource IDs of the VMs to keep running (VM > Properties > Resource ID), e.g. [\"/subscriptions/…/resourceGroups/rg-vpn/providers/Microsoft.Compute/virtualMachines/radix\"]" }
+    },
+    "everyMinutes": {
+      "type": "int",
+      "defaultValue": 5,
+      "minValue": 1,
+      "metadata": { "description": "How often to check (5 min ≈ $1-1.5 per month)." }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]"
+    }
+  },
+  "variables": {
+    "api": "api-version=2024-07-01",
+    "msi": { "type": "ManagedServiceIdentity", "audience": "https://management.azure.com/" }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "spot-autostart",
+      "location": "[parameters('location')]",
+      "identity": { "type": "SystemAssigned" },
+      "properties": {
+        "state": "Enabled",
+        "parameters": { "vmIds": { "value": "[parameters('vmIds')]" } },
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": { "vmIds": { "type": "Array", "defaultValue": [] } },
+          "triggers": {
+            "Every_few_minutes": {
+              "type": "Recurrence",
+              "recurrence": { "frequency": "Minute", "interval": "[parameters('everyMinutes')]" }
+            }
+          },
+          "actions": {
+            "For_each_VM": {
+              "type": "Foreach",
+              "foreach": "@parameters('vmIds')",
+              "runtimeConfiguration": { "concurrency": { "repetitions": 5 } },
+              "actions": {
+                "Get_power_state": {
+                  "type": "Http",
+                  "inputs": {
+                    "method": "GET",
+                    "uri": "[concat('https://management.azure.com@{items(''For_each_VM'')}/instanceView?', variables('api'))]",
+                    "authentication": "[variables('msi')]"
+                  }
+                },
+                "If_deallocated": {
+                  "type": "If",
+                  "runAfter": { "Get_power_state": ["Succeeded"] },
+                  "expression": {
+                    "and": [{ "contains": ["@string(body('Get_power_state')?['statuses'])", "PowerState/deallocated"] }]
+                  },
+                  "actions": {
+                    "Start_VM": {
+                      "type": "Http",
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "[concat('https://management.azure.com@{items(''For_each_VM'')}/start?', variables('api'))]",
+                        "authentication": "[variables('msi')]"
+                      }
+                    }
+                  },
+                  "else": { "actions": {} }
+                }
+              }
+            }
+          },
+          "outputs": {}
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "spot-start-now",
+      "location": "[parameters('location')]",
+      "identity": { "type": "SystemAssigned" },
+      "properties": {
+        "state": "Enabled",
+        "parameters": { "vmIds": { "value": "[parameters('vmIds')]" } },
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": { "vmIds": { "type": "Array", "defaultValue": [] } },
+          "triggers": {
+            "manual": {
+              "type": "Request",
+              "kind": "Http",
+              "inputs": { "method": "GET" }
+            }
+          },
+          "actions": {
+            "For_each_VM": {
+              "type": "Foreach",
+              "foreach": "@parameters('vmIds')",
+              "actions": {
+                "Start_VM": {
+                  "type": "Http",
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "[concat('https://management.azure.com@{items(''For_each_VM'')}/start?', variables('api'))]",
+                    "authentication": "[variables('msi')]"
+                  }
+                }
+              }
+            },
+            "Reply": {
+              "type": "Response",
+              "kind": "Http",
+              "runAfter": { "For_each_VM": ["Succeeded", "Failed"] },
+              "inputs": {
+                "statusCode": 200,
+                "headers": { "Content-Type": "text/plain; charset=utf-8" },
+                "body": "Start requested for @{length(parameters('vmIds'))} VM(s). They are up in 1-2 minutes (already running = nothing changes)."
+              }
+            }
+          },
+          "outputs": {}
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "startNowUrl": {
+      "type": "string",
+      "value": "[listCallbackUrl(resourceId('Microsoft.Logic/workflows/triggers', 'spot-start-now', 'manual'), '2019-05-01').value]"
+    },
+    "autostartPrincipalId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Logic/workflows', 'spot-autostart'), '2019-05-01', 'full').identity.principalId]"
+    }
+  }
+}
