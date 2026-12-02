@@ -449,7 +449,14 @@
     else toast(`<span class="warn">⚠ ${esc(r.rcs || "")} ${esc(r.error)}</span>`);
     await refresh();
     // An interrupted "Save all documents" for this company? Continue it (already-saved documents are skipped).
-    if (kind === "company" && r.ok) await maybeResumeBulk();
+    // Not awaited, and only once this page save has finished: the documents run waits for `capturing` to clear,
+    // and this function runs inside the save (awaiting it here was a deadlock: "Saving documents 0/N" forever).
+    // With the autopilot on, autopilotStep below saves the missing documents itself.
+    if (kind === "company" && r.ok && !autopilotOn())
+      (async () => {
+        while (capturing) await sleep(300);
+        await maybeResumeBulk();
+      })();
     // Optional: save this company's documents straight away (only for the page you opened, once).
     // Automatic documents only for companies in the document scope (DOCUMENT_SCOPE on the engine) and only the
     // kept filing types (the engine's /filings answer marks each filing "wanted").
@@ -662,7 +669,7 @@
     let outcome = "done";
     render();
     // A page save already walking the filings pages? Let it finish first (it moves the table).
-    while (capturing) await sleep(300);
+    while (capturing && !bulk.stop) await sleep(300);
     // The rows live on several pages of 200: start on page 1, then move page by page.
     if (filingPageCount() > 1) await gotoFirstFilingsPage();
     pages: for (;;) {
