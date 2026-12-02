@@ -288,7 +288,7 @@ The LBR filings list is kept for every captured company. The filing PDFs themsel
 
 | `DOCUMENT_SCOPE` | Companies whose PDFs are kept |
 |---|---|
-| `cssf` (default) | CSSF entities that are not funds: ManCos / AIFMs, banks, financial institutions, supervised service providers, GPs with a CSSF record (about 1,450). Funds (umbrella, sub-fund, standalone, master, feeder) are left out. |
+| `cssf` (default) | CSSF entities that are not funds (ManCos / AIFMs, banks, financial institutions, supervised service providers, GPs with a CSSF record), **plus every service provider without a CSSF record** (domiciliation, accounting, audit, corporate services): about 2,050. Funds (umbrella, sub-fund, standalone, master, feeder) are left out. The work list opens companies in this scope first. |
 | `legacy` | service providers and general partners of funds (`fund_role = general_partner`), the rule before the CSSF run |
 
 Within those companies, only useful **filing types** keep their PDF (`DOCUMENT_FILINGS`, default `selected`; `all` keeps every one):

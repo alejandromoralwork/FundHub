@@ -6,8 +6,9 @@
  *   status endpoint (the browser extension shows "Save all documents" only in scope) and reports.
  *   The rule is chosen with the env var DOCUMENT_SCOPE (read at call time):
  *   - "cssf" (default): CSSF entities that are not funds — supervised firms, ManCos / AIFMs, banks, financial
- *     institutions, service providers, GPs with a CSSF record. Funds (umbrellas, sub-funds, standalone,
- *     master / feeder) are left out.
+ *     institutions, service providers, GPs with a CSSF record — AND every service provider, CSSF-listed or not
+ *     (domiciliation agents, accountants, auditors, corporate-services firms…). Funds (umbrellas, sub-funds,
+ *     standalone, master / feeder) are left out.
  *   - "legacy": service providers and fund general partners (the rule before the CSSF run).
  *   Within a company in scope, only some FILING TYPES are worth their PDF (DOCUMENT_FILINGS, default "selected"):
  *   annual accounts and consolidated accounts (all variants), coordinated articles of association, registration, and modifications whose
@@ -33,7 +34,7 @@ export function documentScopeMode(): DocumentScopeMode {
 }
 
 const LABELS: Record<DocumentScopeMode, string> = {
-  cssf: "CSSF entities that are not funds (supervised firms, ManCos / AIFMs, banks, service providers)",
+  cssf: "CSSF entities that are not funds (supervised firms, ManCos / AIFMs, banks) and all service providers",
   legacy: "service providers and fund general partners (GPs)",
 };
 
@@ -46,14 +47,14 @@ export type DocumentScopeInput = { isServiceProvider: boolean | null; fundRole: 
 /** Kind: function. Does this company get its filing PDFs? (Same rule as documentScopeSql.) */
 export function wantsDocuments(c: DocumentScopeInput, mode = documentScopeMode()): boolean {
   if (mode === "legacy") return !!c.isServiceProvider || c.fundRole === "general_partner";
-  return c.hasCssf && c.companyKind !== "fund" && !(FUND_ROLES_WITHOUT_DOCUMENTS as readonly string[]).includes(c.fundRole ?? "");
+  return (c.hasCssf || !!c.isServiceProvider) && c.companyKind !== "fund" && !(FUND_ROLES_WITHOUT_DOCUMENTS as readonly string[]).includes(c.fundRole ?? "");
 }
 
 /** Kind: function. The same rule as SQL, for a companies alias (default `e`). Never null (the extension checks `=== false`). */
 export function documentScopeSql(alias = "e", mode = documentScopeMode()): SQL {
   if (mode === "legacy") return sql.raw(`(coalesce(${alias}.is_service_provider, false) or coalesce(${alias}.fund_role = 'general_partner', false))`);
   const roles = FUND_ROLES_WITHOUT_DOCUMENTS.map((r) => `'${r}'`).join(", ");
-  return sql`(${cssfLinkedSql(alias)} and ${sql.raw(`${alias}.company_kind <> 'fund' and coalesce(${alias}.fund_role, '') not in (${roles})`)})`;
+  return sql`((${cssfLinkedSql(alias)} or ${sql.raw(`coalesce(${alias}.is_service_provider, false)`)}) and ${sql.raw(`${alias}.company_kind <> 'fund' and coalesce(${alias}.fund_role, '') not in (${roles})`)})`;
 }
 
 // ------------------------------------------------------------------ which filings get their document

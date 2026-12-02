@@ -83,7 +83,7 @@ test("document scope: CSSF non-funds by default; the legacy rule on request", ()
   assert.equal(wantsDocuments(cssfGp, "cssf"), true);
   assert.equal(wantsDocuments(cssfFund, "cssf"), false);
   assert.equal(wantsDocuments(selfManagedSicav, "cssf"), false);
-  assert.equal(wantsDocuments(lawFirm, "cssf"), false);
+  assert.equal(wantsDocuments(lawFirm, "cssf"), true); // every service provider, CSSF-listed or not
   assert.equal(wantsDocuments(plainGp, "cssf"), false);
 
   assert.equal(wantsDocuments(lawFirm, "legacy"), true);

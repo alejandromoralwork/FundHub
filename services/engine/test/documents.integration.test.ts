@@ -2,7 +2,7 @@
  * FILE: services/engine/test/documents.integration.test.ts
  * PART: scraping engine (services/engine) — integration tests (need the engine database)
  * WHAT IT DOES: Against a real engine database:
- *   - documentScopeSql: a CSSF ManCo is in scope, a CSSF fund and a non-CSSF service provider are not
+ *   - documentScopeSql: a CSSF ManCo and a non-CSSF service provider are in scope, a CSSF fund is not
  *     (the latter is in the legacy scope);
  *   - recomputeCompany sets registry_status; validCompanySql accepts a sub-fund of a verified umbrella only;
  *   - storeDocument: a non-PDF is refused, a PDF of another company's filing is refused, an out-of-scope company
@@ -66,7 +66,7 @@ test("document scope SQL and the RCS existence gate", { skip }, async () => {
         (await tx.execute<{ w: boolean }>(sql`select ${documentScopeSql("e", mode)} as w from core.companies e where e.id = ${id}`)).rows[0].w;
       assert.equal(await scope(manco, "cssf"), true);
       assert.equal(await scope(fund, "cssf"), false);
-      assert.equal(await scope(sp, "cssf"), false);
+      assert.equal(await scope(sp, "cssf"), true); // service providers are in scope even without a CSSF record
       assert.equal(await scope(sp, "legacy"), true);
 
       // The sub-fund hangs under the umbrella; the orphan has no structure.

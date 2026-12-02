@@ -250,7 +250,7 @@ export async function nextNumbers(skip: Set<string>, n = 5): Promise<string[]> {
       join core.companies e on e.id = i.company_id
       where i.scheme = 'rcs'
         and not exists (select 1 from staging.source_records s where s.source = 'rcs' and s.external_id = i.value and s.state in ('found', 'not_found'))
-      order by e.tier desc, e.is_service_provider desc, (e.company_kind = 'asset_manager') desc, i.value
+      order by ${documentScopeSql("e")} desc, e.tier desc, e.is_service_provider desc, (e.company_kind = 'asset_manager') desc, i.value
       limit ${n + skip.size}`)
   ).rows;
   return rows.map((r) => r.rcs).filter((r) => !skip.has(r)).slice(0, n);
@@ -296,7 +296,7 @@ export async function nextCompanies(skip: Set<string>, n = 10, filter = ""): Pro
       where i.scheme = 'rcs'
         and not exists (select 1 from staging.source_records s where s.source = 'rcs' and s.external_id = i.value and s.state in ('found', 'not_found'))
         ${where}
-      order by e.tier desc, e.is_service_provider desc, (e.company_kind = 'asset_manager') desc, i.value
+      order by ${documentScopeSql("e")} desc, e.tier desc, e.is_service_provider desc, (e.company_kind = 'asset_manager') desc, i.value
       limit ${n + skip.size}`)
   ).rows;
   return rows
