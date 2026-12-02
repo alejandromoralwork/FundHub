@@ -52,3 +52,13 @@ test("matching is strict: same core name and same branch flag, exactly one", () 
   assert.equal(m.rcs, "B2");
   assert.ok(m.candidates.length === 2 && m.candidates[0].same);
 });
+
+test("a branch matches its parent's bare name on LBR, but never a Luxembourg-only company or a subsidiary", () => {
+  assert.equal(matchName("WAYSTONE MANAGEMENT COMPANY (IE) LIMITED - LUXEMBOURG BRANCH", [{ rcs: "B211711", name: "WAYSTONE MANAGEMENT COMPANY (IE) LIMITED" }, { rcs: "B96744", name: "Waystone Management Company (Lux) S.A." }]).rcs, "B211711");
+  assert.equal(matchName("BANQUE POPULAIRE ALSACE LORRAINE CHAMPAGNE, Succursale du Luxembourg", [{ rcs: "B271764", name: "BANQUE POPULAIRE ALSACE LORRAINE CHAMPAGNE" }]).rcs, "B271764");
+  assert.equal(matchName("Banca March, S.A., Luxembourg Branch", [{ rcs: "B286760", name: "Banca March Luxembourg S.A." }]).status, "no_match");
+  assert.equal(matchName("ACME CAPITAL, Luxembourg Branch", [{ rcs: "B1", name: "ACME CAPITAL S.à r.l." }]).status, "no_match");
+  assert.equal(matchName("STONEX FINANCIAL EUROPE GMBH-LUXEMBOURG BRANCH", [{ rcs: "B10821", name: "StoneX Financial Europe S.A." }]).status, "no_match");
+  assert.equal(matchName("BNP Paribas, succursale de Luxembourg", [{ rcs: "B231078", name: "BNP PARIBAS RAIF" }]).status, "no_match");
+  assert.equal(matchName("Agricultural Bank of China, Luxembourg Branch", [{ rcs: "B192273", name: "Agricultural Bank of China (Luxembourg) S.A." }]).status, "no_match");
+});

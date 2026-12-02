@@ -39,8 +39,8 @@ const BRANCH_PATTERNS = [
 const LEGAL = new Set([
   "sa", "s", "a", "sarl", "rl", "sas", "se", "sca", "scs", "scsp", "sc", "sci", "snc", "secs", "srl", "scrl", "sl", "spa", "sprl",
   "asbl", "gmbh", "ag", "aktiengesellschaft", "kg", "kgaa", "plc", "ltd", "limited", "llp", "lp", "llc", "inc", "corp", "nv", "bv",
-  "ab", "as", "oyj", "psf", "sicav", "sicaf", "raif", "sif", "spf", "soparfi",
-]);
+  "ab", "as", "oyj", "psf",
+]); // fund / holding labels (sicav, raif, sif, sicar, spf…) stay in the core: a fund is not its manager
 
 /** Kind: constant. Legal forms told apart when both names state one (folded words → family). */
 const FORMS: [string[], string][] = [
@@ -50,6 +50,9 @@ const FORMS: [string[], string][] = [
   [["llp"], "llp"], [["lp"], "lp"], [["llc"], "llc"], [["inc"], "inc"], [["nv"], "nv"], [["bv"], "bv"], [["ab"], "ab"],
   [["spa"], "spa"], [["srl"], "srl"], [["sl"], "sl"], [["asbl"], "asbl"], [["scrl"], "scrl"], [["snc"], "snc"], [["secs"], "secs"],
 ];
+/** Kind: constant. Legal forms only a Luxembourg company has: such a record is never a foreign company's branch. */
+const LUX_ONLY_FORMS = new Set(["sarl", "scs", "scsp", "sca", "secs", "snc", "asbl"]);
+
 /** Kind: function. The legal form a folded, dot-free word list states (the last one found), or null. */
 function legalForm(words: string[]): string | null {
   let found: string | null = null;
@@ -108,13 +111,20 @@ export function matchName(name: string, items: { rcs: string; name: string; stat
     const c = coreName(i.name);
     // Same core name, both (or neither) a branch, and the same legal form when both names state one.
     const same = c.core === t.core && c.branch === t.branch && (!c.form || !t.form || c.form === t.form);
-    return { rcs: i.rcs, name: i.name, score: Math.round(jaccard(c.core, t.core) * 100) / 100, same, struck: i.status === "struck_off" || !!i.struckOff };
+    // LBR often registers a foreign company's Luxembourg branch under the parent's bare name ("WAYSTONE MANAGEMENT
+    // COMPANY (IE) LIMITED" = its Luxembourg branch). Accepted only as a fallback, for an identical core name,
+    // when the record's legal form is not a Luxembourg-only one and agrees with the branch's when both state one.
+    // A record whose name says "Luxembourg" is the Luxembourg subsidiary, not the branch.
+    const parent =
+      !same && t.branch && !c.branch && c.core === t.core && !/luxemb/i.test(i.name) && !LUX_ONLY_FORMS.has(c.form ?? "") && (!c.form || !t.form || c.form === t.form);
+    return { rcs: i.rcs, name: i.name, score: Math.round(jaccard(c.core, t.core) * 100) / 100, same, parent, struck: i.status === "struck_off" || !!i.struckOff };
   });
   const candidates = scored
     .sort((a, b) => Number(b.same) - Number(a.same) || b.score - a.score)
     .slice(0, 10)
     .map(({ rcs, name, score, same }) => ({ rcs, name, score, same }));
   let same = scored.filter((s) => s.same);
+  if (!same.length) same = scored.filter((s) => s.parent); // the branch under its parent's name
   if (same.length > 1 && same.filter((s) => !s.struck).length === 1) same = same.filter((s) => !s.struck); // the live one
   if (same.length === 1) return { status: "matched", rcs: same[0].rcs, candidates };
   return { status: same.length ? "ambiguous" : "no_match", rcs: null, candidates };
