@@ -20,9 +20,9 @@
 import { Coordinator } from "./coordinator";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@fundhub/engine-db/client";
 import { documents, filings, type RoundScope } from "@fundhub/engine-db/schema";
@@ -493,6 +493,11 @@ export async function startCaptureServer() {
   let nextSlot = 0;
   const STOP_MS = 30 * 60_000;
   const idOf = (v: unknown) => String(v ?? "").slice(0, 64);
+  // Run log of the instances: what each decided per company (docs saved / skipped and why, failures, reloads,
+  // collisions, stops). In the journal (🧭 lines), in <data>/logs/extension-YYYY-MM-DD.jsonl, and the last 1000
+  // events at GET /coord/log — so a run can be checked afterwards.
+  const logDir = join(dirname(dir), "logs");
+  const events: Record<string, unknown>[] = [];
   const server = createServer(async (req, res) => {
     try {
       const origin = req.headers.origin;
@@ -565,6 +570,21 @@ export async function startCaptureServer() {
         await readJson(req);
         coord.resume();
         return reply(200, { ok: true });
+      }
+      if (req.method === "POST" && url.pathname === "/coord/log") {
+        const b = await readJson<{ id?: string; rcs?: string; event?: string; detail?: string; ext?: string }>(req);
+        const e = { t: new Date().toISOString(), id: idOf(b.id).slice(0, 8), rcs: normalizeRcs(b.rcs ?? null), event: String(b.event ?? "").slice(0, 40), detail: String(b.detail ?? "").slice(0, 300), ext: String(req.headers["x-fundhub-ext"] ?? "").slice(0, 12) };
+        events.push(e);
+        if (events.length > 1000) events.splice(0, events.length - 1000);
+        console.log(`🧭 [${e.id}] ${e.rcs ?? "-"} ${e.event}${e.detail ? ` — ${e.detail}` : ""}`);
+        mkdir(logDir, { recursive: true })
+          .then(() => appendFile(join(logDir, `extension-${e.t.slice(0, 10)}.jsonl`), JSON.stringify(e) + "\n"))
+          .catch(() => {});
+        return reply(200, { ok: true });
+      }
+      if (req.method === "GET" && url.pathname === "/coord/log") {
+        const n = Math.min(1000, Number(url.searchParams.get("n")) || 200);
+        return reply(200, { ok: true, events: events.slice(-n) });
       }
       // The instances running now (popup / console).
       if (req.method === "GET" && url.pathname === "/coord") {

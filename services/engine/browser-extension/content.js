@@ -36,6 +36,8 @@
     return tab;
   });
   const owner = () => tab.iid || "";
+  /** One line in the engine's run log (journal 🧭, logs/extension-*.jsonl, GET /coord/log): what this instance decided. */
+  const logEv = (event, detail = "") => send({ type: "coord-log", id: owner(), rcs: rcsOfPage(), event, detail: String(detail).slice(0, 300) });
   let lastKey = "";
   let apiData = [];
   let lastClick = { filing: null, at: 0 };
@@ -83,6 +85,7 @@
     const prev = reloads && reloads.key === key && Date.now() - reloads.at < 15 * 60_000 ? reloads.n : 0;
     if (prev >= RELOAD_MAX) return false;
     await tabSet({ reloads: { key, n: prev + 1, at: Date.now() } });
+    logEv("reload", `${why} (${prev + 1}/${RELOAD_MAX})`);
     ui.note = `↻ ${why} — reloading the page (${prev + 1}/${RELOAD_MAX}), the run continues by itself…`;
     render();
     await sleep(1000);
@@ -813,6 +816,7 @@
 
   async function autopilotStart() {
     await apSave({ on: true, count: 0, max: AUTOPILOT_MAX, fails: 0, startedAt: Date.now(), reason: "" });
+    logEv("start", `filter: ${settings.filter || "all"}`);
     await send({ type: "coord-resume" }); // Start lifts an engine-wide stop (Stop all / access limit) for every instance
     beat();
     render();
@@ -830,6 +834,7 @@
     apNextAt = 0;
     if (bulk) (bulk.stop = true), (bulk.userStop = true);
     await apSave({ on: false, reason });
+    logEv("stop", reason);
     // The quota is per account: LBR's access limit in one instance stops them all (through the engine).
     if (reason === LIMIT_STOP && !fromEngine) send({ type: "coord-stop", reason: "another window met LBR's access limit (quota). Wait a while, then press Start again." });
     send({ type: "coord-leave", id: owner() }); // this instance's company is free again
@@ -865,6 +870,7 @@
   async function autopilotFailed(rcs, why) {
     const fails = ((tab.autopilot && tab.autopilot.fails) || 0) + 1;
     await apSave({ fails });
+    logEv("failed", `${why} (${fails} in a row)`);
     if (fails >= 12) return autopilotStop(`12 companies in a row failed (last: ${rcs || "?"}, ${why}). Check LBR in this tab, then press Start.`);
     if (rcs) await send({ type: "skip", rcs }); // so the work list moves on
     if (fails % 3 === 0) {
@@ -909,6 +915,7 @@
       // Another instance works on this company (two landed on it, or the engine restarted): leave it to that one.
       await beat();
       if (ui.heldByOther) {
+        logEv("taken", "another instance has this company — moving on");
         ui.note = "Another window is working on this company — moving on to another one.";
         return autopilotWaitThenNext(1500);
       }
@@ -917,6 +924,8 @@
       if (!autopilotOn() || outcome === "reloading") return; // stopped meanwhile / the page reloads and continues
       if (outcome === "blocked") return autopilotStop(limitOnScreen() ? LIMIT_STOP : "LBR's certificate check stayed stuck, even after reloading the page.");
       if (outcome === "error") return autopilotFailed(rcsOfPage(), "documents did not arrive");
+      const co = ui.company || {};
+      logEv("done", co.docs_wanted === false ? "documents: none — not in the document scope" : `documents: ${outcome}, ${co.docs_saved ?? "?"}/${co.with_docs ?? "?"} saved`);
       const count = ((tab.autopilot && tab.autopilot.count) || 0) + 1;
       await apSave({ count, fails: 0 });
       if (count >= ((tab.autopilot && tab.autopilot.max) || AUTOPILOT_MAX)) return autopilotStop(`reached ${count} companies (one run). Press Start for more.`);
@@ -1004,6 +1013,7 @@
   setInterval(() => {
     const stuck = (autopilotOn() || !!bulk) && checkOnScreen() && !limitOnScreen();
     if (stuck && document.hidden) {
+      if (!focusAsked) logEv("focus", "certificate check in a background tab — asking for a turn as the active tab");
       send({ type: "need-focus" });
       focusAsked = true;
     } else if (focusAsked && !stuck) {

@@ -183,6 +183,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           return reply(await call("/coord/next", { id: msg.id, done: msg.done || null, filter: msg.filter || "" }));
         case "coord-leave":
           return reply(await call("/coord/leave", { id: msg.id }));
+        case "coord-log":
+          return reply(await call("/coord/log", { id: msg.id, rcs: msg.rcs || null, event: msg.event, detail: msg.detail || "" }));
         case "coord-stop":
           return reply(await call("/coord/stop", { reason: msg.reason || "" }));
         case "coord-resume":
