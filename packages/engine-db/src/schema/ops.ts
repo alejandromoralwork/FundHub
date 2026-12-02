@@ -14,7 +14,7 @@
  */
 
 import { sql } from "drizzle-orm";
-import { boolean, index, integer, jsonb, primaryKey, real, serial, text, uniqueIndex } from "drizzle-orm/pg-core";
+import { boolean, index, integer, jsonb, primaryKey, real, serial, text, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { ACQUISITION_METHODS, ENGINE_SOURCES, LAYERS, REVIEW_MODES, RUN_STATUSES, SESSION_STATES, SOURCE_KINDS } from "../enums";
 import { day, ops, ts } from "./shared";
 
@@ -276,6 +276,36 @@ export const lbrSearchWords = ops.table(
     createdAt: ts("created_at").notNull().defaultNow(),
   },
   (t) => [index("lbr_search_words_next_idx").on(t.status, t.phase, t.seen)],
+);
+
+// ------------------------------------------------------------------ LBR name searches
+
+/** Kind: constant. States of a name search (see core/name-search.ts). */
+export const NAME_SEARCH_STATUSES = ["pending", "matched", "merged", "ambiguous", "no_match", "skipped"] as const;
+/** Kind: type alias. One result of a name search, kept for review. */
+export type NameSearchCandidate = { rcs: string; name: string; score: number; same: boolean };
+
+/**
+ * Kind: table "ops.lbr_name_searches". Companies in the document scope that have no RCS number (CSSF / GLEIF only):
+ * each is searched BY NAME on LBR (the person runs the search with the extension's search sweep, first in line).
+ * The results page is matched to the company: one exact match → its RCS number is added (or the company is
+ * merged into the one that already has that number) and it joins the work list; several or none → kept for
+ * review with the results (candidates).
+ */
+export const lbrNameSearches = ops.table(
+  "lbr_name_searches",
+  {
+    companyId: uuid("company_id").primaryKey(),
+    term: text("term").notNull(),
+    status: text("status", { enum: NAME_SEARCH_STATUSES }).notNull().default("pending"),
+    rcs: text("rcs"),
+    candidates: jsonb("candidates").$type<NameSearchCandidate[]>(),
+    searches: integer("searches").notNull().default(0),
+    searchedAt: ts("searched_at"),
+    decidedBy: text("decided_by"),
+    createdAt: ts("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("lbr_name_searches_status_idx").on(t.status), index("lbr_name_searches_term_idx").on(t.term)],
 );
 
 // ------------------------------------------------------------------ news

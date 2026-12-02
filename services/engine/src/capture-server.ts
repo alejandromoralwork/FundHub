@@ -30,7 +30,9 @@ import { withActor } from "@fundhub/engine-db/core/entity";
 import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, isLatestOnlyType } from "@fundhub/engine-db/core/document-scope";
 import { cssfLinkedSql } from "@fundhub/engine-db/core/registry";
 import { isDocumentSha, verifyDocumentLink } from "@fundhub/engine-db/core/document-link";
-import { nextSweepItems, planSweep, recordSearch, resetSkippedSweep, skipSweepTerm, sweepStats } from "@fundhub/engine-db/core/sweep";
+import { foldTerm, nextSweepItems as nextWordItems, planSweep, recordSearch, resetSkippedSweep, skipSweepTerm, sweepStats, type SweepItem } from "@fundhub/engine-db/core/sweep";
+import { nameSearchStats, nextNameSearches, planNameSearches, recordNameSearch } from "@fundhub/engine-db/core/name-search";
+
 import { activeRound, closeRound, listRounds, nextItems, recordDocument, recordVisit, resetSkipped, roundStats, skipItem, startRound } from "@fundhub/engine-db/core/rounds";
 import { config } from "./config";
 import { ingest } from "./pipeline/ingest";
@@ -39,6 +41,16 @@ import type { ParsedRecord, RawCapture, SourceAdapter } from "./core/types";
 import { blobKey, makeBlobStore, sha256 } from "./storage";
 import { parseLbrBulk, LBR_BULK_PARSER_VERSION } from "./sources/lbr-bulk/parse";
 import { parseRcs, parseRcsSearchList, parseRcsText, rcsFromUrl, RCS_PARSER_VERSION, RcsPageError, type RcsListItem } from "./sources/rcs/parse";
+
+/**
+ * Kind: async function. The next searches of the sweep: first the NAME searches (companies of the document scope
+ * with no RCS number, see core/name-search.ts), then the sweep's words.
+ */
+async function nextSweepItems(n = 6): Promise<(SweepItem & { name?: string })[]> {
+  const names = (await nextNameSearches(n)).map((r) => ({ term: r.term, seen: 0, origin: "name", phase: 0, name: r.name }));
+  return names.length >= n ? names : [...names, ...(await nextWordItems(n - names.length))];
+}
+
 
 /** Kind: constant. The only website allowed to send captures. */
 const ALLOWED_ORIGIN = "https://www.lbr.lu";
@@ -225,6 +237,9 @@ async function storeListAndSweep(list: { total: number | null; items: RcsListIte
   } catch {
     /* not a URL */
   }
+  // A name search (company without RCS number)? Match the page first, so the stored rows link to that company.
+  const named = term ? await recordNameSearch(term, list.items) : null;
+  if (named) console.log(`🔎 name search "${named.term}": ${named.matched} matched, ${named.merged} merged, ${named.ambiguous} ambiguous, ${named.noMatch} not found`);
   const sweep = term ? await recordSearch(term, list.total, list.items, newRcs) : null;
   if (!background) return { stats: await storeSearchList(list, url, blobs), newNumbers, sweep };
   for (const n of numbers) pendingNumbers.add(n);
@@ -617,19 +632,23 @@ export async function startCaptureServer() {
       // LBR search sweep: the plan of searches YOU run, one click each (see packages/engine-db/src/core/sweep.ts).
       if (req.method === "GET" && url.pathname === "/sweep") {
         const n = Math.min(50, Number(url.searchParams.get("n")) || 6);
-        return reply(200, { ok: true, sweep: await sweepStats(), next: await nextSweepItems(n) });
+        return reply(200, { ok: true, sweep: { ...(await sweepStats()), names: await nameSearchStats() }, next: await nextSweepItems(n) });
       }
       if (req.method === "POST" && url.pathname === "/sweep/plan") {
-        const planned = await planSweep();
+        const planned = { ...(await planSweep()), names: await planNameSearches() };
         console.log(`🔎 search sweep planned: ${JSON.stringify(planned)}`);
         return reply(200, { ok: true, planned, sweep: await sweepStats(), next: await nextSweepItems(6) });
       }
       if (req.method === "POST" && url.pathname === "/sweep/skip") {
         const { term } = await readJson<{ term: string }>(req);
         await skipSweepTerm(term);
+        await db.execute(sql`update ops.lbr_name_searches set status = 'skipped' where term = ${foldTerm(term)} and status = 'pending'`);
         return reply(200, { ok: true, sweep: await sweepStats(), next: await nextSweepItems(6) });
       }
-      if (req.method === "POST" && url.pathname === "/sweep/reset-skipped") return reply(200, { ok: true, reset: await resetSkippedSweep(), next: await nextSweepItems(6) });
+      if (req.method === "POST" && url.pathname === "/sweep/reset-skipped") {
+        await db.execute(sql`update ops.lbr_name_searches set status = 'pending' where status = 'skipped'`);
+        return reply(200, { ok: true, reset: await resetSkippedSweep(), next: await nextSweepItems(6) });
+      }
       if (req.method === "GET" && url.pathname === "/stats") return reply(200, { ok: true, stats: await captureStats() });
       if (req.method === "GET" && url.pathname === "/company") {
         const rcs = normalizeRcs(url.searchParams.get("rcs"));
