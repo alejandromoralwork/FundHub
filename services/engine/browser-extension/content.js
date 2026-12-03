@@ -671,56 +671,96 @@
     return footer >= 0 ? t.slice(0, footer) + "\n" + extra.join("\n") + t.slice(footer) : t + "\n" + extra.join("\n");
   }
 
-  /** After a document click: nothing on screen (no check, no download) this long → scroll + key presses, repeated. */
-  const DOC_NUDGE_MS = 3_500;
-  /** …still nothing this long → click the same document again (once; no request left the page, so no double download). */
-  const DOC_RECLICK_MS = 7_000;
-  /** …and still nothing this long → "stalled" (the caller reloads the page). */
-  const DOC_STALL_RELOAD_MS = 14_000;
+  /**
+   * Timings after a document click, counted from the last sign of life (no certificate check, no download):
+   * nudge (scroll + mouse + keys) every nudgeMs, click the document again once at reclickMs, give up ("stalled",
+   * the caller reloads the page) at reloadMs. The engine hands each company one ARM (a timing variant) at random
+   * to compare them; an arm with nudge / reclick off still records when it WOULD have acted ("nudge-skip",
+   * "reclick-skip") — the baseline. See services/engine/src/telemetry.ts and GET /telemetry/summary.
+   */
+  const DEFAULT_ARM = { name: "base", nudgeMs: 3_500, nudge: true, reclickMs: 7_000, reclick: true, reloadMs: 14_000 };
+  /** The arm of this company: the one the engine gave with it (autopilot), else the default. */
+  function currentArm() {
+    const ap = tab.autopilot || {};
+    const a = ap.arm;
+    if (a && ap.target && ap.target === rcsOfPage() && a.nudgeMs > 0 && a.reclickMs > 0 && a.reloadMs > 0) return a;
+    return DEFAULT_ARM;
+  }
   /**
    * Waits for the clicked document. LBR's certificate check sometimes only appears after page activity: while
-   * neither the check nor the document request shows up, the page is nudged (scroll, mouse, keys) every
-   * DOC_NUDGE_MS; after DOC_RECLICK_MS the document is clicked again (once, `reclick`); after DOC_STALL_RELOAD_MS
-   * it gives up with "stalled". While the check is on screen or the document downloads, it just waits (the
-   * click's own DOC_WAIT_MS timeout still applies).
+   * neither the check nor the document request shows up, the arm's actions run (see above). While the check is on
+   * screen or the document downloads, it just waits (the click's own DOC_WAIT_MS timeout still applies).
+   * Every click sends one trace (its timeline) to the engine.
    * @returns true (arrived), false (timed out / stopped), "stalled".
    */
-  async function waitDocument(got, reclick) {
+  async function waitDocument(got, reclick, filing) {
+    const arm = currentArm();
+    const t0 = Date.now();
+    const ev = [];
+    const mark = (kind) => ev.push([Date.now() - t0, kind]);
+    const hiddenAtClick = document.hidden;
     let result = null;
     got.then((v) => (result = v));
     if (bulk) bulk.docStarted = 0;
-    let quietSince = Date.now();
-    let lastNudge = Date.now();
+    let quietSince = t0;
+    let lastNudge = t0;
     let nudges = 0;
     let reclicked = false;
+    let check = false;
+    let started = false;
+    let hidden = hiddenAtClick;
+    let outcome = null;
     while (result === null) {
       await sleep(400);
-      if (result !== null || !bulk || bulk.stop) break;
-      if (checkOnScreen() || bulk.docStarted) {
+      if (document.hidden !== hidden) (hidden = document.hidden), mark(hidden ? "hidden" : "visible");
+      const onCheck = checkOnScreen();
+      if (onCheck !== check) (check = onCheck), mark(check ? "check-on" : "check-off");
+      if (bulk && bulk.docStarted && !started) (started = true), ev.push([Math.max(0, bulk.docStarted - t0), "doc-start"]);
+      if (result !== null) break;
+      if (!bulk || bulk.stop) {
+        outcome = "stopped";
+        break;
+      }
+      if (onCheck || started) {
         quietSince = lastNudge = Date.now();
         continue;
       }
-      if (Date.now() - quietSince >= DOC_STALL_RELOAD_MS) {
-        logEv("stalled", `no certificate check and no document ${DOC_STALL_RELOAD_MS / 1000} s after the click (${nudges} nudges${reclicked ? ", clicked again" : ""})`);
-        return "stalled";
+      if (Date.now() - quietSince >= arm.reloadMs) {
+        logEv("stalled", `no certificate check and no document ${arm.reloadMs / 1000} s after the click (arm ${arm.name}, ${nudges} nudges${reclicked ? ", clicked again" : ""})`);
+        outcome = "stalled";
+        break;
       }
-      if (!reclicked && reclick && Date.now() - quietSince >= DOC_RECLICK_MS) {
+      if (!reclicked && reclick && Date.now() - quietSince >= arm.reclickMs) {
         reclicked = true;
-        ui.note = "LBR did not respond — asking for the document again…";
-        render();
-        reclick();
         lastNudge = Date.now();
+        if (arm.reclick) {
+          mark("reclick");
+          ui.note = "LBR did not respond — asking for the document again…";
+          render();
+          reclick();
+        } else mark("reclick-skip");
         continue;
       }
-      if (Date.now() - lastNudge >= DOC_NUDGE_MS) {
+      if (Date.now() - lastNudge >= arm.nudgeMs) {
         nudges++;
-        await nudgePage();
+        if (arm.nudge) {
+          mark("nudge");
+          await nudgePage();
+        } else mark("nudge-skip");
         lastNudge = Date.now();
       }
     }
-    if (result === null) result = await got;
-    if (reclicked && result === true) logEv("reclick", `the document arrived after clicking it again (${nudges} nudges)`);
-    return result === true;
+    if (!outcome) {
+      if (result === null) result = await got;
+      if (result === true) mark("arrived");
+      outcome = result === true ? "arrived" : bulk && !bulk.stop ? "timeout" : "stopped";
+    }
+    if (reclicked && arm.reclick && outcome === "arrived") logEv("reclick", `the document arrived after clicking it again (${nudges} nudges)`);
+    send({
+      type: "doc-trace",
+      payload: { id: owner(), rcs: rcsOfPage(), filing, arm: arm.name, hidden: hiddenAtClick, instances: ui.instances || 1, ms: Date.now() - t0, outcome, ev },
+    });
+    return outcome === "stalled" ? "stalled" : outcome === "arrived";
   }
 
   async function saveAllDocuments() {
@@ -802,13 +842,13 @@
             lastClick = { filing, at: Date.now() };
             clickElement(c2);
           }
-        });
+        }, filing);
         if (!bulk) break pages;
         if (ok === "stalled") {
           // Neither LBR's check nor the document showed up, even after scrolling / key presses: reload the page;
           // the run resumes after it (bulkResume), skipping what is saved.
           await Promise.allSettled([...uploads]);
-          if (await recoverByReload(`no certificate check and no document within ${DOC_STALL_RELOAD_MS / 1000} s of the click`)) return "reloading";
+          if (await recoverByReload(`no certificate check and no document within ${currentArm().reloadMs / 1000} s of the click`)) return "reloading";
           ui.note = "No document arrived, even after reloading the page — open one document by hand so the flow can be checked. Stopped.";
           outcome = "error";
           break pages;
@@ -1071,7 +1111,7 @@
       if (!autopilotOn()) return;
     }
     // Remembered for bg.js: if LBR redirects this tab to its home page instead, bg.js skips it and opens the next.
-    await apSave({ target: c.rcs, filter: settings.filter || "" });
+    await apSave({ target: c.rcs, filter: settings.filter || "", arm: c.arm || null });
     await send({ type: "open-here", rcs: c.rcs });
   }
 

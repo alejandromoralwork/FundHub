@@ -206,7 +206,7 @@ async function redirectedTab(tabId, attempt = 0) {
     call("/coord/leave", { id }).catch(() => {});
     return save({ on: false, reason: "the work list is empty.", redirects: 0 });
   }
-  await save({ target: c.rcs, redirects });
+  await save({ target: c.rcs, redirects, arm: c.arm || null });
   if (c.waitMs > 0) await new Promise((r) => setTimeout(r, c.waitMs));
   await chrome.tabs.update(tabId, { url: COMPANY(c.rcs) });
 }
@@ -249,6 +249,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           return reply(await call("/coord/leave", { id: msg.id }));
         case "coord-log":
           return reply(await call("/coord/log", { id: msg.id, rcs: msg.rcs || null, event: msg.event, detail: msg.detail || "" }));
+        // One trace per document click (services/engine/src/telemetry.ts).
+        case "doc-trace":
+          return reply(await call("/telemetry/doc", msg.payload || {}));
         case "coord-stop":
           return reply(await call("/coord/stop", { reason: msg.reason || "" }));
         case "coord-resume":

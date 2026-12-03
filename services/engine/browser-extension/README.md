@@ -227,6 +227,11 @@ Run the autopilot in as many tabs, windows or browsers as you like. **The engine
   - after 14 s it reloads the page, and the document run resumes by itself. The run log records `stalled`.
 
   A certificate check or download on screen restarts the clock. A page can be reloaded at most 3 times per company.
+- **Speed experiment and document telemetry (0.12):** every document click sends one trace to the engine. A trace holds the click's timeline: certificate check shown and cleared, document request started, document arrived, nudges, second click, tab shown or hidden. It also records the outcome, whether the tab was in the background, how many instances were running, and the timing variant ("arm") used. Traces go to `<data>/engine/logs/docs-YYYY-MM-DD.jsonl`.
+  - **Arms:** the engine gives each company one arm at random: `base` (nudge 3.5 s, click again 7 s, reload 14 s), `fast` (2 / 4.5 / 10 s), `no-nudge` and `no-reclick`.
+  - **Baseline:** the last two arms leave one action out but still record the moment it would have happened. That shows whether the action itself makes LBR respond, or LBR would have responded anyway.
+  - **Reading the results:** `GET /telemetry/summary?hours=24` compares the arms, background and visible tabs, the effect of each action (the share followed by a response within 3 s, against its skipped twin), and documents per instance-minute by number of instances.
+  - **Ending the experiment:** set `TELEMETRY_ARMS=<winner>` in `services/engine/.env` and restart the capture server.
 - **See the instances:** `GET /coord` on the engine lists the running instances, their company, their state and when each was last seen.
 
 ### Skipped companies and missing documents (0.8.9)

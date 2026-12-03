@@ -18,6 +18,7 @@
  */
 
 import { Coordinator } from "./coordinator";
+import { cleanTrace, pickArm, summarize, type DocTrace } from "./telemetry";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -564,7 +565,8 @@ export async function startCaptureServer() {
           nextSlot = slot + CLAIM_GAP_MS;
           waitMs = slot - now;
         }
-        return reply(200, { ok: true, rcs, waitMs, instances: coord.live().length });
+        // The timing variant for this company's documents (telemetry.ts: arms are compared on the same mix).
+        return reply(200, { ok: true, rcs, waitMs, instances: coord.live().length, arm: rcs ? pickArm() : null });
       }
       // The instance stopped its autopilot: its company is free.
       if (req.method === "POST" && url.pathname === "/coord/leave") {
@@ -596,6 +598,31 @@ export async function startCaptureServer() {
           .then(() => appendFile(join(logDir, `extension-${e.t.slice(0, 10)}.jsonl`), JSON.stringify(e) + "\n"))
           .catch(() => {});
         return reply(200, { ok: true });
+      }
+      // Document-click traces (telemetry.ts): one per click, appended to logs/docs-YYYY-MM-DD.jsonl.
+      if (req.method === "POST" && url.pathname === "/telemetry/doc") {
+        const t = cleanTrace(await readJson<unknown>(req), { t: new Date().toISOString(), ext: String(req.headers["x-fundhub-ext"] ?? "").slice(0, 12) });
+        if (!t) return reply(400, { ok: false, error: "bad trace" });
+        mkdir(logDir, { recursive: true })
+          .then(() => appendFile(join(logDir, `docs-${t.t.slice(0, 10)}.jsonl`), JSON.stringify(t) + "\n"))
+          .catch(() => {});
+        return reply(200, { ok: true });
+      }
+      // What works: arms, background vs visible tabs, actions, throughput. ?hours=24 (default), max 30 days.
+      if (req.method === "GET" && url.pathname === "/telemetry/summary") {
+        const hours = Math.min(720, Math.max(1, Number(url.searchParams.get("hours")) || 24));
+        const since = new Date(Date.now() - hours * 3600_000).toISOString();
+        const files = (await readdir(logDir).catch(() => [] as string[])).filter((f) => /^docs-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(5, 15) >= since.slice(0, 10)).sort();
+        const traces: DocTrace[] = [];
+        for (const f of files)
+          for (const line of (await readFile(join(logDir, f), "utf8")).split("\n")) {
+            if (!line) continue;
+            try {
+              const t = JSON.parse(line) as DocTrace;
+              if (t.t >= since) traces.push(t);
+            } catch {}
+          }
+        return reply(200, { ok: true, hours, ...summarize(traces) });
       }
       if (req.method === "GET" && url.pathname === "/coord/log") {
         const n = Math.min(1000, Number(url.searchParams.get("n")) || 200);
