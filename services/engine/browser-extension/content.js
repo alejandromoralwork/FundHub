@@ -120,11 +120,26 @@
     render();
     const h = Math.max(document.body?.scrollHeight || 0, 1200);
     const move = (y) => document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 200 + Math.round(Math.random() * 400), clientY: y, view: window }));
+    // Key presses (down / up arrows, page down / up, shift) on the focused element: like scrolling, they often make
+    // a slow check appear.
+    const KEYS = [
+      ["ArrowDown", 40],
+      ["PageDown", 34],
+      ["ArrowUp", 38],
+      ["PageUp", 33],
+      ["Shift", 16],
+    ];
+    const press = (i) => {
+      const [key, keyCode] = KEYS[i % KEYS.length];
+      const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document;
+      for (const type of ["keydown", "keyup"]) target.dispatchEvent(new KeyboardEvent(type, { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true, view: window }));
+    };
     const start = window.scrollY;
-    for (const y of [h * 0.3, h * 0.6, h, h * 0.5, 0, start]) {
+    for (const [i, y] of [h * 0.3, h * 0.6, h, h * 0.5, 0, start].entries()) {
       window.scrollTo({ top: y, behavior: "smooth" });
       window.dispatchEvent(new Event("scroll"));
       move(100 + Math.round(Math.random() * 300));
+      press(i);
       await sleep(450);
     }
     if (ui.note.startsWith("LBR seems stuck")) ui.note = "";
@@ -538,6 +553,10 @@
       apiData.push({ url: msg.url, json: msg.json });
       return;
     }
+    if (msg.kind === "doc-start") {
+      if (bulk) bulk.docStarted = Date.now();
+      return;
+    }
     if (msg.kind === "pdf" && settings.enabled) {
       const filingNumber = (msg.url.match(FILING_RE) || [])[0] || (Date.now() - lastClick.at < 60_000 ? lastClick.filing : null);
       // The document is in hand: let "Save all documents" click the next one while this one uploads.
@@ -652,6 +671,45 @@
     return footer >= 0 ? t.slice(0, footer) + "\n" + extra.join("\n") + t.slice(footer) : t + "\n" + extra.join("\n");
   }
 
+  /** After a document click: nothing on screen (no check, no download) this long → scroll + key presses, repeated. */
+  const DOC_NUDGE_MS = 5_000;
+  /** …and still nothing this long → "stalled" (the caller reloads the page). */
+  const DOC_STALL_RELOAD_MS = 20_000;
+  /**
+   * Waits for the clicked document. LBR's certificate check sometimes only appears after page activity: while
+   * neither the check nor the document request shows up, the page is nudged (scroll, mouse, keys) every
+   * DOC_NUDGE_MS; after DOC_STALL_RELOAD_MS of that it gives up with "stalled". While the check is on screen or
+   * the document downloads, it just waits (the click's own DOC_WAIT_MS timeout still applies).
+   * @returns true (arrived), false (timed out / stopped), "stalled".
+   */
+  async function waitDocument(got) {
+    let result = null;
+    got.then((v) => (result = v));
+    if (bulk) bulk.docStarted = 0;
+    let quietSince = Date.now();
+    let lastNudge = Date.now();
+    let nudges = 0;
+    while (result === null) {
+      await sleep(400);
+      if (result !== null || !bulk || bulk.stop) break;
+      if (checkOnScreen() || bulk.docStarted) {
+        quietSince = lastNudge = Date.now();
+        continue;
+      }
+      if (Date.now() - quietSince >= DOC_STALL_RELOAD_MS) {
+        logEv("stalled", `no certificate check and no document ${DOC_STALL_RELOAD_MS / 1000} s after the click (${nudges} nudges)`);
+        return "stalled";
+      }
+      if (Date.now() - lastNudge >= DOC_NUDGE_MS) {
+        nudges++;
+        await nudgePage();
+        lastNudge = Date.now();
+      }
+    }
+    if (result === null) result = await got;
+    return result === true;
+  }
+
   async function saveAllDocuments() {
     const rcs = rcsOfPage();
     if (!rcs || bulk) return "busy";
@@ -723,8 +781,17 @@
         });
         lastClick = { filing, at: Date.now() };
         clickElement(ctl);
-        const ok = await got; // resolves when the PDF reaches the page; its upload continues in the background
+        const ok = await waitDocument(got); // the PDF reached the page (its upload continues in the background)
         if (!bulk) break pages;
+        if (ok === "stalled") {
+          // Neither LBR's check nor the document showed up, even after scrolling / key presses: reload the page;
+          // the run resumes after it (bulkResume), skipping what is saved.
+          await Promise.allSettled([...uploads]);
+          if (await recoverByReload(`no certificate check and no document within ${DOC_STALL_RELOAD_MS / 1000} s of the click`)) return "reloading";
+          ui.note = "No document arrived, even after reloading the page — open one document by hand so the flow can be checked. Stopped.";
+          outcome = "error";
+          break pages;
+        }
         if (ok) {
           bulk.done++;
           misses = 0;

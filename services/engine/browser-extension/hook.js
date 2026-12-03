@@ -72,9 +72,17 @@
     true,
   );
 
+  // A document request leaving the page (the certificate check passed): content.js stops nudging / does not reload
+  // while it downloads.
+  const isDocRequest = (url) => /\/deposits\/[A-Za-z]?\d/.test(String(url || ""));
+
   // fetch()
   const origFetch = window.fetch;
   window.fetch = async function (...args) {
+    try {
+      const u = args[0] && args[0].url ? args[0].url : args[0];
+      if (isDocRequest(u)) post({ kind: "doc-start", url: String(u) });
+    } catch (_) {}
     const res = await origFetch.apply(this, args);
     try {
       const url = res.url || String(args[0] && args[0].url ? args[0].url : args[0]);
@@ -89,6 +97,9 @@
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     this.__fundhubUrl = url;
+    try {
+      if (isDocRequest(url)) post({ kind: "doc-start", url: String(url) });
+    } catch (_) {}
     this.addEventListener("load", () => {
       try {
         const type = this.getResponseHeader("content-type");
