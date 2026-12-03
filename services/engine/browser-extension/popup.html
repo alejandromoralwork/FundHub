@@ -88,7 +88,7 @@
 
       <!-- ---------------- TAB 2: capture rounds -->
       <section class="fh-tab" id="t-capture" hidden>
-        <p class="fh-lead">Opens each known company on LBR so its profile and filings (and, if you want, their PDFs) are saved. Do an <b>initial</b> round once, then an <b>update</b> round every month.</p>
+        <p class="fh-lead">Opens each known company on LBR so its profile, its filings and the PDFs of the key filing types not saved yet are saved. Do an <b>initial</b> round once, then an <b>update</b> round every month.</p>
         <div id="c-body"></div>
 
         <!-- New round form (replaces c-body while open) -->
@@ -116,11 +116,6 @@
           </div>
           <div class="fh-hint">Starting a round closes the current one; it stays in the round register.</div>
         </div>
-
-        <label class="fh-toggle" id="autoDocs-wrap">
-          <input type="checkbox" id="autoDocs" />
-          <span><b>Also save every PDF</b> of each company I open<br /><small>Opens the documents not saved yet, a few seconds apart. Slower, but complete.</small></span>
-        </label>
 
         <details class="fh-more" id="c-queue-wrap">
           <summary>Up next <span id="c-queue-n"></span></summary>

@@ -28,13 +28,14 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@fundhub/engine-db/client";
 import { documents, filings, type RoundScope } from "@fundhub/engine-db/schema";
 import { withActor } from "@fundhub/engine-db/core/entity";
-import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, isLatestOnlyType } from "@fundhub/engine-db/core/document-scope";
+import { documentFilingsLabel, documentScopeLabel, documentScopeSql, filingDocumentSql, isLatestOnlyType, peopleFilingsOn } from "@fundhub/engine-db/core/document-scope";
 import { cssfLinkedSql } from "@fundhub/engine-db/core/registry";
 import { isDocumentSha, verifyDocumentLink } from "@fundhub/engine-db/core/document-link";
 import { foldTerm, nextSweepItems as nextWordItems, planSweep, recordSearch, resetSkippedSweep, skipSweepTerm, sweepStats, type SweepItem } from "@fundhub/engine-db/core/sweep";
 import { nameSearchStats, nextNameSearches, planNameSearches, recordNameSearch } from "@fundhub/engine-db/core/name-search";
 
-import { activeRound, closeRound, listRounds, nextItems, recordDocument, recordVisit, resetSkipped, roundStats, skipItem, startRound } from "@fundhub/engine-db/core/rounds";
+import { activeRound, addUncaptured, closeRound, ensureRound, listRounds, nextItems, recordDocument, recordVisit, resetSkipped, roundStats, skipItem, startRound } from "@fundhub/engine-db/core/rounds";
+import { countRunDocument, listRuns, recordEvent, recordNotShown, touchRun } from "@fundhub/engine-db/core/capture-runs";
 import { config } from "./config";
 import { ingest } from "./pipeline/ingest";
 import { normalizeRcs } from "./core/normalize";
@@ -452,15 +453,19 @@ export async function storeDocument(body: DocumentBody, blobs = makeBlobStore(co
   // The filing, when its company page was captured: its company, and whether it already has its document.
   const [filing] = filingNumber
     ? (
-        await db.execute<{ doc: string | null; rcs: string; company_id: string | null; type: string; details: string[]; wanted: boolean }>(sql`
-          select f.document_sha256 as doc, s.external_id as rcs, s.company_id, f.type, f.details, ${filingDocumentSql("f")} as wanted from clean.filings f
-          join staging.source_records s on s.id = f.source_record_id where f.filing_number = ${filingNumber}`)
+        await db.execute<{ doc: string | null; rcs: string; company_id: string | null; type: string; details: string[]; wanted: boolean; struck: boolean; kept: boolean }>(sql`
+          select f.document_sha256 as doc, s.external_id as rcs, s.company_id, f.type, f.details, ${filingDocumentSql("f")} as wanted,
+                 coalesce((select e.status = 'struck_off' from core.companies e where e.id = s.company_id), false) as struck,
+                 ${filingDocumentSql("f", peopleFilingsOn(), false)} as kept
+          from clean.filings f join staging.source_records s on s.id = f.source_record_id where f.filing_number = ${filingNumber}`)
       ).rows
     : [];
   // Only some filing types keep their document; the type is known only once the company page is saved.
   if (!filing) return { ok: false, error: `Not saved: filing ${filingNumber ?? "?"} is not known yet — save the company page first (its "List of filings" tab).` };
   if (!filing.wanted)
-    return isLatestOnlyType(filing.type)
+    return filing.struck && filing.kept
+      ? { ok: false, skipped: true, error: `Not saved: the company is struck off — only its annual accounts, domiciliation filings / registered-office changes and latest coordinated articles are kept.` }
+      : isLatestOnlyType(filing.type)
       ? { ok: false, skipped: true, error: `Not saved: a newer "${filing.type}" filing exists — only the most recent management regulations are kept.` }
       : { ok: false, skipped: true, error: `Not saved: "${filing.type}" is not a kept filing type (${documentFilingsLabel()}).` };
   if (filing && sentRcs && filing.rcs !== sentRcs) return { ok: false, error: `Not saved: filing ${filingNumber} belongs to ${filing.rcs}, not ${sentRcs}.` };
@@ -514,6 +519,39 @@ export async function startCaptureServer() {
   // events at GET /coord/log — so a run can be checked afterwards.
   const logDir = join(dirname(dir), "logs");
   const events: Record<string, unknown>[] = [];
+  /** Database record of the run log (core/capture-runs.ts); a failure is logged, never breaks the run. */
+  const dbEvent = (e: Parameters<typeof recordEvent>[0]) => recordEvent(e).catch((err) => console.error("run record:", err instanceof Error ? err.message : err));
+  // The work is always done in a round (core/rounds.ts ensureRound): checked when an instance asks for its next
+  // company, at most once a minute; companies found since (not captured yet) are added to the active round every
+  // 10 minutes, whatever its kind.
+  /** Discovery: search word → the window that holds it (until it is booked, or the claim expires). */
+  const searchClaims = new Map<string, { id: string; until: number }>();
+  const SEARCH_CLAIM_MS = 3 * 60_000;
+  let roundCheckAt = 0;
+  let roundAddAt = 0;
+  const roundForWork = async () => {
+    const now = Date.now();
+    if (now < roundCheckAt) return;
+    roundCheckAt = now + 60_000;
+    const out = await ensureRound();
+    if (out.closed) {
+      console.log(`⏹  round finished: ${out.closed}`);
+      dbEvent({ instanceId: "", rcs: null, event: "round-close", detail: `${out.closed}: no company left` });
+    }
+    if (out.started && out.round) {
+      const items = (await roundStats(out.round.id)).total;
+      console.log(`🔁 round started by itself: ${out.round.name} — ${items} companies`);
+      dbEvent({ instanceId: "", rcs: null, event: "round-start", detail: `${out.round.name} (${out.round.kind}, ${items} companies)` });
+      roundAddAt = now + 600_000;
+    } else if (out.round && now >= roundAddAt) {
+      roundAddAt = now + 600_000;
+      const added = await addUncaptured(out.round.id, out.round.scope);
+      if (added) {
+        console.log(`➕ ${added} companies found since added to ${out.round.name}`);
+        dbEvent({ instanceId: "", rcs: null, event: "round-add", detail: `${added} companies found since added to ${out.round.name}` });
+      }
+    }
+  };
   const server = createServer(async (req, res) => {
     try {
       const origin = req.headers.origin;
@@ -547,15 +585,32 @@ export async function startCaptureServer() {
         const id = idOf(b.id);
         if (!id) return reply(400, { ok: false, error: "id required" });
         const { mine } = coord.beat(id, normalizeRcs(b.rcs ?? null), { state: String(b.state ?? "").slice(0, 20), filter: String(b.filter ?? "").slice(0, 40) });
+        touchRun(id).catch(() => {});
         return reply(200, { ok: true, mine, stop: coord.stopped(), instances: coord.live().length });
       }
       // "I am done with `done` (or gave up on it): what next?" The server picks a company no instance has.
       if (req.method === "POST" && url.pathname === "/coord/next") {
-        const b = await readJson<{ id?: string; done?: string | null; filter?: string }>(req);
+        const b = await readJson<{ id?: string; done?: string | null; filter?: string; mode?: string }>(req);
         const id = idOf(b.id);
         if (!id) return reply(400, { ok: false, error: "id required" });
         const stop = coord.stopped();
         if (stop) return reply(200, { ok: true, rcs: null, stop });
+        // Discovery autopilot (extension 0.14+): the next search — pending name searches first, then the sweep's
+        // words — that no other discovery window holds. Page opens share the same spacing as company opens.
+        if (b.mode === "discovery") {
+          const now = Date.now();
+          for (const [t, c] of searchClaims) if (c.until < now || c.id === id) searchClaims.delete(t);
+          const item = (await nextSweepItems(20)).find((x) => !searchClaims.has(x.term)) ?? null;
+          let waitMs = 0;
+          if (item) {
+            searchClaims.set(item.term, { id, until: now + SEARCH_CLAIM_MS });
+            const slot = Math.max(now, nextSlot);
+            nextSlot = slot + CLAIM_GAP_MS;
+            waitMs = slot - now;
+          }
+          return reply(200, { ok: true, term: item?.term ?? null, origin: item?.origin ?? null, name: item?.name ?? null, waitMs, instances: coord.live().length });
+        }
+        await roundForWork();
         const items = await queue(30, String(b.filter ?? ""), id);
         const rcs = coord.next(id, items.map((q) => q.rcs), normalizeRcs(b.done ?? null)); // synchronous pick
         let waitMs = 0;
@@ -593,6 +648,7 @@ export async function startCaptureServer() {
         const e = { t: new Date().toISOString(), id: idOf(b.id).slice(0, 8), rcs: normalizeRcs(b.rcs ?? null), event: String(b.event ?? "").slice(0, 40), detail: String(b.detail ?? "").slice(0, 300), ext: String(req.headers["x-fundhub-ext"] ?? "").slice(0, 12) };
         events.push(e);
         if (events.length > 1000) events.splice(0, events.length - 1000);
+        dbEvent({ instanceId: idOf(b.id), rcs: e.rcs, event: e.event, detail: e.detail, ext: e.ext });
         console.log(`🧭 [${e.id}] ${e.rcs ?? "-"} ${e.event}${e.detail ? ` — ${e.detail}` : ""}`);
         mkdir(logDir, { recursive: true })
           .then(() => appendFile(join(logDir, `extension-${e.t.slice(0, 10)}.jsonl`), JSON.stringify(e) + "\n"))
@@ -638,6 +694,8 @@ export async function startCaptureServer() {
         return reply(200, { ok: true, events: events.slice(-n) });
       }
       // The instances running now (popup / console).
+      // The runs of the autopilot windows, recorded in the database (ops.lbr_capture_runs), most recent first.
+      if (req.method === "GET" && url.pathname === "/runs") return reply(200, { ok: true, runs: await listRuns(Math.min(500, Number(url.searchParams.get("n")) || 50)) });
       if (req.method === "GET" && url.pathname === "/coord") {
         const t = Date.now();
         return reply(200, { ok: true, stop: coord.stopped(), instances: coord.live().map((i) => ({ ...i, seenAgoS: Math.round((t - i.lastSeen) / 1000) })) });
@@ -735,6 +793,9 @@ export async function startCaptureServer() {
         if (lane) up.lane = lane;
         const queuedMs = Number(url.searchParams.get("qms"));
         if (Number.isFinite(queuedMs) && queuedMs >= 0) up.queuedMs = Math.round(queuedMs);
+        // The run it came from (extension 0.14+): counted in ops.lbr_capture_runs.
+        const inst = idOf(url.searchParams.get("inst"));
+        if (inst && out.ok && !out.alreadySaved) countRunDocument(inst).catch(() => {});
         mkdir(logDir, { recursive: true })
           .then(() => appendFile(join(logDir, `uploads-${up.t.slice(0, 10)}.jsonl`), JSON.stringify(up) + "\n"))
           .catch(() => {});
@@ -748,8 +809,17 @@ export async function startCaptureServer() {
         return reply(200, out);
       }
       if (req.method === "POST" && url.pathname === "/skip") {
-        const { rcs } = await readJson<{ rcs: string }>(req);
+        const { rcs, reason, id } = await readJson<{ rcs: string; reason?: string; id?: string }>(req);
         const n = normalizeRcs(rcs);
+        // LBR sent the tab to its home page instead of this company (extension 0.14+): twice, an hour apart or more,
+        // and the number is marked not found (core/capture-runs.ts recordNotShown) — it leaves the lists for good.
+        if (n && reason === "home") {
+          const ns = await recordNotShown(n, idOf(id)).catch((err) => (console.error("not-shown:", err instanceof Error ? err.message : err), null));
+          if (ns?.marked) {
+            console.log(`∅ ${n} marked not found on LBR (not shown ${ns.times} times)`);
+            return reply(200, { ok: true, notFound: true, round: await roundInfo(), next: (await queue(5)).map((q) => q.rcs) });
+          }
+        }
         // In a round the skip is recorded (and "Reset skipped" brings it back); otherwise only for this session.
         if (n && !(await skipItem(n))) skip.add(n);
         return reply(200, { ok: true, round: await roundInfo(), next: (await queue(5)).map((q) => q.rcs) });

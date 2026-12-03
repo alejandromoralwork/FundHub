@@ -289,6 +289,76 @@ test("management regulations: only the company's most recent one keeps its PDF (
   }
 });
 
+test("struck-off companies keep every accounts and domiciliation PDF and their latest articles, nothing else (store and purge)", { skip }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fh-so-"));
+  const blobs = new FsBlobStore(dir);
+  const n = String(Date.now()).slice(-7);
+  const key = (pdf: Buffer) => `docs/${sha256(pdf).slice(0, 2)}/${sha256(pdf)}.pdf`;
+  const pdfs: Buffer[] = [];
+  const made: { company: string; rec: number }[] = [];
+  // One company with: accounts 2019 + accounts (eCDF) 2021, two registered-office modifications, a director-only
+  // one, coordinated articles 2018 (saved) and 2021 (not yet).
+  const build = async (status: "struck_off" | "active", prefix: string) => {
+    const [c] = await db.insert(companies).values({ canonicalName: `${tag} ${prefix} Trading SA`, normalizedName: `${tag} ${prefix} trading sa`, status }).returning({ id: companies.id });
+    const [rec] = await db.insert(sourceRecords).values({ source: "rcs", externalId: `B${prefix}${n}`, companyId: c.id }).returning({ id: sourceRecords.id });
+    made.push({ company: c.id, rec: rec.id });
+    const f = (i: number) => `L${prefix}${n}${i}`;
+    const rows: [string, string, string[], string, boolean][] = [
+      [f(1), "Annual accounts", [], "2019-05-01", true],
+      [f(2), "Annual accounts (eCDF)", [], "2021-05-01", true],
+      [f(3), "Modification", ["Registered office"], "2018-01-01", true],
+      [f(4), "Modification", ["Registered office"], "2020-01-01", false],
+      [f(5), "Modification", ["Director(s)"], "2022-01-01", false],
+      [f(6), "Coordinated articles of association", [], "2018-01-01", true],
+      [f(7), "Coordinated articles of association", [], "2021-01-01", false],
+    ];
+    for (const [num, type, details, date, saved] of rows) {
+      let sha: string | null = null;
+      if (saved) {
+        const pdf = Buffer.from(`%PDF-1.7 ${tag} ${num}`);
+        pdfs.push(pdf);
+        sha = sha256(pdf);
+        await blobs.put(key(pdf), pdf);
+        await db.insert(documents).values({ sha256: sha, blobKey: key(pdf), mime: "application/pdf", bytes: pdf.length, filingNumber: num });
+      }
+      await db.insert(filings).values({ filingNumber: num, sourceRecordId: rec.id, type, details, filingDate: date, hasDocuments: true, documentSha256: sha });
+    }
+    return { rec: rec.id, f };
+  };
+  try {
+    const so = await build("struck_off", "8");
+    const act = await build("active", "7");
+    const wanted = async (rec: number) =>
+      Object.fromEntries((await db.execute<{ n: string; w: boolean }>(sql`select f.filing_number as n, ${filingDocumentSql("f")} as w from clean.filings f where f.source_record_id = ${rec}`)).rows.map((r) => [r.n, r.w]));
+    // Struck off: both accounts, both registered-office changes, the 2021 articles only; not the director change.
+    assert.deepEqual(await wanted(so.rec), { [so.f(1)]: true, [so.f(2)]: true, [so.f(3)]: true, [so.f(4)]: true, [so.f(5)]: false, [so.f(6)]: false, [so.f(7)]: true });
+    // Active: unchanged rule.
+    assert.deepEqual(await wanted(act.rec), { [act.f(1)]: true, [act.f(2)]: true, [act.f(3)]: true, [act.f(4)]: true, [act.f(5)]: false, [act.f(6)]: true, [act.f(7)]: true });
+    // An older document of a struck-off company is refused with its reason.
+    // (older articles: kept for an active company, not for a struck-off one)
+    const older = await storeDocument({ url: `https://www.lbr.lu/x/${so.f(6)}`, contentType: "application/pdf", bytes: Buffer.from(`%PDF-1.7 ${tag} again`), filingNumber: so.f(6) }, blobs);
+    assert.equal(older.ok, false);
+    assert.match(String(older.error), /struck off/);
+    // The purge removes the struck-off company's older articles; accounts and the office change stay; the active company keeps all.
+    await purgeUnwantedDocuments(blobs, { apply: true });
+    const exists = async (num: string) => blobs.exists(key(Buffer.from(`%PDF-1.7 ${tag} ${num}`)));
+    assert.deepEqual(
+      await Promise.all([1, 2, 3, 6].map((i) => exists(so.f(i)))),
+      [true, true, true, false],
+    );
+    assert.deepEqual(await Promise.all([1, 2, 3, 6].map((i) => exists(act.f(i)))), [true, true, true, true]);
+    const linked = (await db.select({ n: filings.filingNumber }).from(filings).where(eq(filings.sourceRecordId, so.rec))).length;
+    assert.equal(linked, 7); // the filings list itself is never touched
+  } finally {
+    for (const m of made) {
+      await db.delete(sourceRecords).where(eq(sourceRecords.id, m.rec));
+      await db.delete(companies).where(eq(companies.id, m.company));
+    }
+    if (pdfs.length) await db.delete(documents).where(inArray(documents.sha256, pdfs.map((p) => sha256(p))));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("teardown", { skip }, async () => {
   await pool.end();
 });

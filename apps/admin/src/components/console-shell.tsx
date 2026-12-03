@@ -151,6 +151,7 @@ const RESOURCES = [
   { name: "engine-sources", list: "/engine/sources", meta: { label: "Sources", parent: "engine" } },
   { name: "engine-quality", list: "/engine/quality", meta: { label: "Data quality", parent: "engine" } },
   { name: "engine-jobs", list: "/engine/jobs", meta: { label: "Jobs & schedules", parent: "engine" } },
+  { name: "engine-lbr", list: "/engine/lbr", meta: { label: "LBR coverage", parent: "engine" } },
   { name: "engine-rounds", list: "/engine/rounds", meta: { label: "LBR capture rounds", parent: "engine" } },
   // Golden records → website listings, accepted field by field by staff.
   { name: "pipeline", list: "/pipeline", meta: { label: "Publish review", icon: <CloudDownloadOutlined /> } },

@@ -68,7 +68,7 @@ export function RcsSessionCard({ sessions }: { sessions: { source: string; state
 }
 
 /** Kind: React component. The active capture round: progress, results so far, next companies. */
-function CurrentRoundCard({ round }: { round: Round }) {
+export function CurrentRoundCard({ round }: { round: Round }) {
   if (!round)
     return (
       <Card size="small" title="Capture round">

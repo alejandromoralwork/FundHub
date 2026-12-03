@@ -72,6 +72,7 @@ Guards that keep a run going without a person:
   - CSSF entities that are not funds, and every service provider;
   - every investment-related company: funds and fund legal forms (SICAV, SCSp, SCA, RAIF…), GPs, SPVs, HoldCos, and names that say holding, management, invest, capital, partners, fund…
 - **Which filing types:** only those worth their PDF. That means annual and consolidated accounts, coordinated articles, registration, domiciliation, dissolution and liquidation filings, the latest FCP management regulations, and modifications of name, registered office, auditor, associates or capital.
+- **Struck-off companies ("radiée"):** only their annual and consolidated accounts (every year), their domiciliation filings and registered-office changes (every one), and their latest coordinated articles. That's a fraction of the ~13–26 PDFs an active company keeps. In force since 3 Dec 2026, when 3,620 PDFs (1.6 GB) of other types were deleted. Older accounts deleted under that day's first, stricter version (2,572 PDFs across 219 companies) come back when those companies are reopened. Companies in liquidation keep the normal rule.
 - **The managers track:** for funds, GPs, HoldCos and SPVs (never ManCos, AIFMs, service providers or banks), also the director, manager and daily-management changes and resignations. These show whether the staff of a fund administrator sit on fund or GP boards.
 - **Storage:** each PDF is stored once, at `docs/<2 hex>/<sha256>.pdf` on the data disk. The database keeps only its metadata.
 
@@ -83,17 +84,31 @@ Guards that keep a run going without a person:
   3. tier, service provider, asset manager;
   4. RCS number.
 - **Work-list filters** (popup): service providers, asset managers, CSSF entities, saved companies still missing documents (`docs`), or a name or number.
-- **The search sweep** runs LBR searches one at a time with Alt+Shift+S. It does two things:
+- **The search sweep** runs LBR searches one at a time with Alt+Shift+S, or unattended with the **Discovery autopilot** (0.14: Autopilot card → ▶ Discovery; the engine hands each tab the next pending sweep word via `/coord/next` `mode=discovery`, claimed for 3 min; results list saved, pause 3–6 s, up to 2,000 searches per run; no company pages, no PDFs). It does two things:
   - finds RCS numbers the engine doesn't know yet;
   - runs **name searches** for service providers and managers in scope that have no RCS number. A results page with exactly one strict match gives that company its RCS number, or merges it into the company that already has that number.
-- **Rounds** make a full pass over a scope and record each visit. They are used for the first pass and for monthly updates.
+- **Two lists, one flow.**
+  - **Discovery** finds RCS numbers not in our list yet: the search sweep (word searches, by key press or the Discovery autopilot), name searches, and the LBR bulk data. On 3 Dec 2026: 48,135 B numbers known out of up to ~314,400 issued; 105 of 11,423 sweep words done.
+  - **Rounds** capture the companies in our list.
+  - A number found by discovery joins the active round within 10 minutes, whatever its kind (`addUncaptured`).
+- **Not found ("null"):**
+  - **By number:** an explicit LBR "not found" page marks the number `not_found` at once (`staging.source_records`). More often LBR redirects to its home page instead. That also happens to real companies (on 3 Dec: 10 numbers, 4 of them active), so once is no proof. Each time is an event `not-shown`; **at the second time, at least an hour apart**, the number is marked `not_found` and leaves the work lists and rounds for good (`recordNotShown` in `core/capture-runs.ts`; round item `not_found`; run-log event `not-found`). A company already captured is never marked this way. A redirect to the *login* page doesn't count (the session ended).
+  - **By name:** a name search with no match is kept as `no_match` in `ops.lbr_name_searches`, with LBR's results for review.
+- **Rounds** make a full pass over a scope and record each visit. **Since 0.14 the work is always in a round:** when a window asks for a company and no round is active (or the active one has nothing left), the server starts the next one by itself (`ensureRound` in `core/rounds.ts`):
+  - an **initial** round ("Initial pass …") of the companies not captured yet, in the work-list order above. Companies found later are added to it every 10 minutes;
+  - then **update** rounds ("Update YYYY-MM") of the companies not captured in the last 25 days.
+
+  Every round fetches only the PDFs not saved yet, of the fixed list of kept filing types (§3). There is no option to save every PDF any more: the popup switch "Also save every PDF" and the engine settings `DOCUMENT_FILINGS=all` / `DOCUMENT_STRUCK_OFF=all` were removed in 0.14.
 
 ## 5. Monitoring: where to look
 
 | What | Where |
 |---|---|
+| **Coverage at a glance**: RCS numbers known per prefix, search sweep and name searches (discovery); companies captured / to capture / not found, in the document scope too; key PDFs saved vs missing, companies complete; per day (searches, numbers, captured, PDFs); runs; numbers not found or not shown once | Admin console → Company intelligence → **LBR coverage** (`/admin/engine/lbr`; `core/capture-coverage.ts`, read straight from the database) |
 | Server log (pages ✓, documents 📄, run events 🧭, name searches 🔎) | `journalctl -u fundhub-capture -f` |
-| Run log: start, done, failed, taken, redirect, reload, focus, check, stalled, reclick, stop | `GET /coord/log?n=200`, or `/srv/fundhub-data/engine/logs/extension-YYYY-MM-DD.jsonl` |
+| Run log: start, done, failed, taken, redirect, reload, focus, check, stalled, reclick, upload-failed, stop, round-start / round-close / round-add | Database `ops.lbr_capture_events` (0.14); also `GET /coord/log?n=200` and `/srv/fundhub-data/engine/logs/extension-YYYY-MM-DD.jsonl` |
+| Runs: one row per window from Start to Stop, with its round, companies done / failed, new PDFs, how it ended (`running`, `ended`, or `lost` when the window went away) | Database `ops.lbr_capture_runs`; `GET /runs?n=50` |
+| Rounds and what happened to each company (captured, changed, held, unchanged, failed, skipped, new filings, new PDFs) | Database `ops.lbr_capture_rounds` / `ops.lbr_capture_round_items`; `GET /round`, `/rounds`; Admin → round register |
 | Instances running now | `GET /coord` |
 | Speed experiment: one trace per document click, the comparison of timing arms, background vs visible tab, the effect of each action, throughput by number of instances, upload speed and how busy the uplink is | `GET /telemetry/summary?hours=24`; raw data in `logs/docs-*.jsonl` and `logs/uploads-*.jsonl` |
 | Work list, sweep, name searches, round | `GET /stats`, `/sweep`, `/round` |
@@ -233,7 +248,7 @@ Both the disk and the time point the same way:
 
 | # | Improvement | Why |
 |---|---|---|
-| 1 | Put struck-off and `unknown`-status companies at the end of the work list | 3,433 struck off; their PDFs are lower value |
+| 1 | Put struck-off and `unknown`-status companies at the end of the work list | 3,433 struck off; their PDFs are lower value. Since 3 Dec they keep only accounts, domiciliation and the latest articles, so this matters less |
 | 2 | Disk-space guard: refuse PDFs and warn below 10 GB free — **urgent now** | Today a full disk would fail every upload; at ~2 GB/hour the free 107 GB last ~2 days of running |
 | 3 | ~~Keep the uploads queue in the browser across a service-worker restart~~ | Done in 0.13.0 (IndexedDB queue, `upload-failed` in the run log) |
 | 4 | Run the name searches (494 pending) | They are the only route to the service providers without an RCS number |

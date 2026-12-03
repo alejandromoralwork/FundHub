@@ -17,6 +17,7 @@ import { and, asc, count, desc, eq, ilike, isNull, or, sql, type SQL } from "dri
 import { db as engineDb } from "@fundhub/engine-db/client";
 import { DISABLED_SCHEDULES_KEY, JOB_CATALOG } from "@fundhub/engine-db/jobs-catalog";
 import { activeRound, listRounds, nextItems, roundItems, roundStats } from "@fundhub/engine-db/core/rounds";
+import { captureCoverage } from "@fundhub/engine-db/core/capture-coverage";
 import {
   activityCategories,
   articles,
@@ -402,6 +403,12 @@ export async function currentRound() {
   const r = await activeRound(engineDb);
   if (!r) return null;
   return plain({ ...r, stats: await roundStats(r.id, engineDb), next: await nextItems(3, engineDb) });
+}
+
+/** Kind: async function. The LBR coverage page: discovery, companies, documents, not found, runs, and the active round. */
+export async function lbrCoveragePage() {
+  const [coverage, round] = await Promise.all([captureCoverage(engineDb), currentRound()]);
+  return { ...plain(coverage), round };
 }
 
 // ------------------------------------------------------------------ pipeline overview (dataflow diagram)

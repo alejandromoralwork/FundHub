@@ -113,7 +113,7 @@ async function enqueueDocument(p, tabId) {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const { body, gz } = await gzip(bytes);
-  const item = { id: Date.now() + "-" + seq++, meta: { url: p.url || "", filingNumber: p.filingNumber || null, rcs: p.rcs || null, size: bytes.length }, body, gz, at: Date.now(), tabId: tabId ?? null, tries: 0 };
+  const item = { id: Date.now() + "-" + seq++, meta: { url: p.url || "", filingNumber: p.filingNumber || null, rcs: p.rcs || null, inst: p.inst || "", size: bytes.length }, body, gz, at: Date.now(), tabId: tabId ?? null, tries: 0 };
   await idbDo("readwrite", (st) => st.put(item)).catch(() => {}); // persistence is best effort
   queue.push(item);
   pump();
@@ -125,6 +125,7 @@ async function uploadOnce(item, lane) {
   const q = new URLSearchParams({ url: item.meta.url, lane: lane.name, qms: String(Date.now() - item.at) });
   if (item.meta.filingNumber) q.set("filing", item.meta.filingNumber);
   if (item.meta.rcs) q.set("rcs", item.meta.rcs);
+  if (item.meta.inst) q.set("inst", item.meta.inst); // the run it belongs to (ops.lbr_capture_runs)
   const { token } = await engine();
   const headers = { "Content-Type": "application/pdf", "X-FundHub-Ext": chrome.runtime.getManifest().version };
   if (item.gz) headers["Content-Encoding"] = "gzip";
@@ -334,8 +335,14 @@ async function redirectedTab(tabId, attempt = 0) {
     call("/coord/leave", { id }).catch(() => {});
     return log("stop", reason);
   }
-  if (target && !attempt) await call("/skip", { rcs: target }).catch(() => {});
-  const c = await call("/coord/next", { id, done: target, filter: ap.filter || "" }).catch(() => null);
+  // Home page (not the login page): LBR may not show this number at all. The engine marks it not found after the
+  // second time, at least an hour apart (it then leaves the lists for good); the login page only means the session ended.
+  const home = !/\/login/i.test(String(t.url || ""));
+  const discovery = ap.mode === "discovery";
+  if (target && !attempt && !discovery) await call("/skip", { rcs: target, ...(home ? { reason: "home", id } : {}) }).catch(() => {});
+  // Discovery: a search LBR answered with its home page — skip that word (the popup's "Reset skipped" brings it back).
+  if (discovery && ap.term && !attempt) await call("/sweep/skip", { term: ap.term }).catch(() => {});
+  const c = await call("/coord/next", { id, done: target, filter: ap.filter || "", ...(discovery ? { mode: "discovery" } : {}) }).catch(() => null);
   if (!c || !c.ok) {
     if (c && c.code === "token") return save({ on: false, reason: c.error, redirects });
     // Engine not reachable: try again (up to ~10 min), the tab stays where it is meanwhile.
@@ -343,6 +350,12 @@ async function redirectedTab(tabId, attempt = 0) {
     return save({ redirects });
   }
   if (c.stop) return save({ on: false, reason: c.stop, redirects: 0 });
+  if (discovery) {
+    if (!c.term) return save({ on: false, reason: "no search left to run.", redirects: 0 });
+    await save({ term: c.term, redirects });
+    if (c.waitMs > 0) await new Promise((r) => setTimeout(r, c.waitMs));
+    return chrome.tabs.update(tabId, { url: SEARCH(c.term) });
+  }
   if (!c.rcs) {
     call("/coord/leave", { id }).catch(() => {});
     return save({ on: false, reason: "the work list is empty.", redirects: 0 });
@@ -353,7 +366,8 @@ async function redirectedTab(tabId, attempt = 0) {
 }
 
 // 0.9.1: the run state moved from chrome.storage.local (shared by all tabs) to per-tab session state.
-chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads"]));
+// 0.14: the "Also save every PDF" switch (autoDocs) is gone: the kept filing types are a fixed list.
+chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads", "autoDocs"]));
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   (async () => {
@@ -385,7 +399,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         case "coord-beat":
           return reply(await call("/coord/beat", { id: msg.id, rcs: msg.rcs || null, state: msg.state || "", filter: msg.filter || "" }));
         case "coord-next":
-          return reply(await call("/coord/next", { id: msg.id, done: msg.done || null, filter: msg.filter || "" }));
+          return reply(await call("/coord/next", { id: msg.id, done: msg.done || null, filter: msg.filter || "", ...(msg.mode ? { mode: msg.mode } : {}) }));
         case "coord-leave":
           return reply(await call("/coord/leave", { id: msg.id }));
         case "coord-log":
@@ -447,6 +461,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           await openCompany(msg.rcs);
           return reply({ ok: true });
         // Autopilot: the next company in the SAME tab that asked (works while you use other tabs / windows).
+        // Discovery autopilot: the next search in the SAME tab that asked.
+        case "open-search-here":
+          if (sender.tab && sender.tab.id != null) await chrome.tabs.update(sender.tab.id, { url: SEARCH(msg.term) });
+          return reply({ ok: true });
         case "open-here":
           if (sender.tab && sender.tab.id != null) await chrome.tabs.update(sender.tab.id, { url: COMPANY(msg.rcs) });
           else await openCompany(msg.rcs);

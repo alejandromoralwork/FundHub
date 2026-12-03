@@ -2,7 +2,7 @@
  * FILE: services/engine/src/pipeline/documents.ts
  * PART: scraping engine (services/engine) — document housekeeping
  * WHAT IT DOES: `engine docs:purge-unwanted [--apply]` — removes saved filing PDFs that no kept filing needs any
- *   more, after the document rules changed (core/document-scope.ts: DOCUMENT_SCOPE / DOCUMENT_FILINGS):
+ *   more, after the document rules changed (core/document-scope.ts: DOCUMENT_SCOPE, the kept filing types):
  *   - a PDF linked only to filings whose TYPE is not kept (signature lists, director-only changes…), or
  *   - a PDF not linked yet whose filing number belongs to a not-kept type.
  *   PDFs linked to at least one kept filing, and PDFs of filings never captured, are left alone. Company scope

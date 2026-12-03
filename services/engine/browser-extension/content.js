@@ -5,21 +5,23 @@
  *      and LBR's anti-robot check is NOT on screen — the page is sent to the FundHub engine (once per page
  *      state), together with the company data the page itself loaded (hook.js).
  *   2. Documents: every filing PDF the page receives is sent too, linked to the filing row you clicked.
- *   3. "Save all documents of this company" (or automatically, with the popup switch "Also save each company's
- *      documents when I open it"): opens that company's remaining documents one after another at a human pace
- *      (4–8 s). Stops by itself on LBR's check / access limit, or when you press Stop. Never leaves the page.
+ *   3. "Save the missing key documents" (by hand from the panel, or by the autopilot): opens the company's documents
+ *      of the kept filing types (a fixed list, decided by the engine) that are not saved yet, one after another.
+ *      Stops by itself on LBR's check / access limit, or when you press Stop. Never leaves the page.
  *   4. The FundHub panel (bottom-right, can be minimised): this company in the engine (captured? filings,
  *      documents saved), progress, and the next companies — you choose; nothing opens by itself.
  *   5. Search sweep (popup tab "1 · Find companies" turns on sweepMode): on a search-results page, what the search found (companies new
- *      to FundHub, list full or not, words added) and a "Next search →" button. One click = one search; never
- *      automatic.
+ *      to FundHub, list full or not, words added) and a "Next search →" button (one key = one search). The Autopilot card's
+ *      "▶ Discovery" runs the same searches unattended: the engine hands out the next term (/coord/next
+ *      mode=discovery), the tab opens it, the results page (RCS number, name, status of up to 199 companies) is
+ *      saved, pause 3–6 s, next term. No company pages, no PDFs.
  */
 (() => {
   const CHECK_RE = /captcha resolution|r[ée]solution du captcha|verifying\.\.\.|error occurred while validating the captcha|access limitation/i;
   const FILING_RE = /\bL\d{9}\b/;
   const ICON = chrome.runtime.getURL("icons/icon32.png");
 
-  const settings = { enabled: true, autoDocs: false, keepLocalCopy: false, minimized: false, filter: "", sweepMode: false };
+  const settings = { enabled: true, keepLocalCopy: false, minimized: false, filter: "", sweepMode: false };
   /**
    * This tab's own run state (autopilot, document-run resume marker, reload counter), kept by bg.js per tab in
    * chrome.storage.session: several windows / tabs can each run the autopilot without sharing counters or resumes.
@@ -42,7 +44,6 @@
   let apiData = [];
   let lastClick = { filing: null, at: 0 };
   let bulk = null; // { total, done, stop, waitingFor, resolve }
-  let autoDocsDoneFor = null;
   /** Filings whose document was saved while this page is open (manual clicks or the run): never requested twice. */
   const savedFilings = new Set();
   let sweepKeyTarget = null; // the word Space / N would search now (null while the page is being booked)
@@ -253,7 +254,7 @@
               : c.docs_wanted === false
                 ? `<span class="muted">Documents not kept for this company (only ${esc(c.docs_scope || "CSSF entities that are not funds")})</span>`
                 : c.with_docs > c.docs_saved
-                ? `<button class="btn" id="bulk">Save all documents of this company</button>`
+                ? `<button class="btn" id="bulk">Save the ${esc(c.with_docs - c.docs_saved)} missing key documents</button>`
                 : c.with_docs
                   ? `<span class="ok">All documents saved</span>`
                   : ""
@@ -286,7 +287,7 @@
       else if (ui.sweepError === "not found") body += `<div class="warn" style="margin-top:6px">The capture receiver is running old code: restart it (Ctrl+C, then start it again) to use the sweep.</div>`;
       else body += `<div class="ok" style="margin-top:6px">Search sweep complete (or not planned yet — see the FundHub popup).</div>`;
     }
-    if (!settings.sweepMode) body += autopilotCard();
+    body += autopilotCard();
     // NEXT company — prominent; you click (or Alt+Shift+N), or the autopilot does.
     const nx = settings.sweepMode ? null : ui.next.find((c) => c.rcs !== rcsOfPage());
     if (nx)
@@ -309,7 +310,8 @@
     root.getElementById("min").onclick = toggleMin;
     root.getElementById("bulk")?.addEventListener("click", saveAllDocuments);
     root.getElementById("stop")?.addEventListener("click", () => bulk && ((bulk.stop = true), (bulk.userStop = true)));
-    root.getElementById("apStart")?.addEventListener("click", autopilotStart);
+    root.getElementById("apStart")?.addEventListener("click", () => autopilotStart("companies"));
+    root.getElementById("apStartD")?.addEventListener("click", () => autopilotStart("discovery"));
     root.getElementById("apStop")?.addEventListener("click", () => autopilotStop("Stopped by you."));
     // Stop every instance (all windows, all browsers): the engine tells them on their next check-in (≤ 10 s).
     root.getElementById("apStopAll")?.addEventListener("click", async () => {
@@ -489,14 +491,9 @@
         while (capturing) await sleep(300);
         await maybeResumeBulk();
       })();
-    // Optional: save this company's documents straight away (only for the page you opened, once).
-    // Automatic documents only for companies in the document scope (DOCUMENT_SCOPE on the engine) and only the
-    // kept filing types (the engine's /filings answer marks each filing "wanted").
-    if (!autopilotOn() && settings.autoDocs && kind === "company" && r.ok && autoDocsDoneFor !== rcsOfPage() && ui.company && ui.company.docs_wanted !== false && ui.company.with_docs > ui.company.docs_saved) {
-      autoDocsDoneFor = rcsOfPage();
-      saveAllDocuments();
-    }
-    if (kind === "company") autopilotStep(r);
+    // Discovery autopilot: a results page (or the company page LBR opened for an exact match) is booked: next search.
+    if (autopilotOn() && apMode() === "discovery") discoveryStep(r, kind);
+    else if (kind === "company") autopilotStep(r);
     return r;
   }
 
@@ -565,7 +562,7 @@
       // The document is in hand: let "Save all documents" click the next one while this one uploads.
       if (bulk && bulk.waitingFor && (!filingNumber || filingNumber === bulk.waitingFor)) bulk.resolve(true);
       // Handed to bg.js's upload queue (answered at once); the upload itself runs there, see uploadDone.
-      const handoff = send({ type: "document", payload: { url: msg.url, contentType: msg.contentType, data: msg.data, filingNumber, rcs: rcsOfPage() } });
+      const handoff = send({ type: "document", payload: { url: msg.url, contentType: msg.contentType, data: msg.data, filingNumber, rcs: rcsOfPage(), inst: owner() } });
       handoffs.add(handoff);
       const r = await handoff.finally(() => handoffs.delete(handoff));
       if (r.ok) {
@@ -958,6 +955,8 @@
   // (beat), asks the engine for its next company (coord-next: one no other instance has), and the engine can
   // stop them all (Stop all, LBR's access limit). See services/engine/src/coordinator.ts.
   const AUTOPILOT_MAX = 300; // companies per run (per window)
+  const DISCOVERY_MAX = 2000; // searches per discovery run (per window)
+  const DISCOVERY_PAUSE_MS = [3_000, 6_000]; // between two searches (the engine also spaces page opens of all windows)
   const AUTOPILOT_PAUSE_MS = [5_000, 10_000]; // between two companies
   const AUTOPILOT_PAGE_TIMEOUT_MS = 60_000; // a company page that never becomes savable is reloaded, then counts as a failure
   let apTimer = null;
@@ -966,28 +965,39 @@
   let apBusy = false;
   let apWatchdog = null;
   const autopilotOn = () => !!(tab.autopilot && tab.autopilot.on);
+  /** What this window's autopilot does: "companies" (the round) or "discovery" (LBR searches). */
+  const apMode = () => (tab.autopilot && tab.autopilot.mode) || "companies";
   const apSave = (patch) => tabSet({ autopilot: { ...(tab.autopilot || {}), ...patch } });
   const LIMIT_STOP = "LBR shows its access limit (quota). Wait a while, then press Start again.";
 
   function autopilotCard() {
     const ap = tab.autopilot || {};
     if (!autopilotOn())
-      return `<div class="card"><div class="row"><b>Autopilot</b><span><button class="btn" id="apStart">▶ Start</button>${ui.instances > 0 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(ui.instances)})</button>` : ""}</span></div>
-        <div class="muted">Saves each company and its key documents, then opens the next one by itself (max ${AUTOPILOT_MAX} per run). Waits through LBR's certificate check; stops on LBR's access limit.</div>
-        ${ap.reason ? `<div class="muted">Last run: ${esc(ap.count || 0)} companies — ${esc(ap.reason)}</div>` : ""}</div>`;
+      return `<div class="card"><div class="row"><b>Autopilot</b><span><button class="btn" id="apStart" title="Capture the companies of the round: page, filings, missing key documents">▶ Companies</button> <button class="btn ghost" id="apStartD" title="Run LBR searches by itself: every results page records its companies (RCS number, name, status)">▶ Discovery</button>${ui.instances > 0 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(ui.instances)})</button>` : ""}</span></div>
+        <div class="muted"><b>Companies</b>: saves each company of the round and its missing key documents, then opens the next one (max ${AUTOPILOT_MAX} per run). <b>Discovery</b>: runs the planned searches one after another (name searches, then the sweep's words); each results page adds its companies to FundHub, and they join the round. Both wait through LBR's certificate check and stop on LBR's access limit.</div>
+        ${ap.reason ? `<div class="muted">Last run (${esc(ap.mode === "discovery" ? "discovery" : "companies")}): ${esc(ap.count || 0)} ${ap.mode === "discovery" ? "searches" : "companies"} — ${esc(ap.reason)}</div>` : ""}</div>`;
     const secs = apNextAt ? Math.max(0, Math.round((apNextAt - Date.now()) / 1000)) : 0;
+    if (apMode() === "discovery") {
+      const n2 = ui.instances || 0;
+      const sr = ui.sweepResult;
+      return `<div class="card"><div class="row"><b>Discovery ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${n2 > 1 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(n2)})</button>` : ""}</span></div>
+        <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || DISCOVERY_MAX)} searches · ${esc(ap.found || 0)} new companies · ${esc(apNextAt ? `next search in ${secs} s` : "saving these results…")}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div>
+        ${sr ? `<div class="muted">Last: "${esc(sr.term)}" — ${esc(sr.rows)} companies, ${esc(sr.newNumbers)} new</div>` : ""}</div>`;
+    }
     const what = bulk ? "saving documents…" : apNextAt ? `next company in ${secs} s` : "saving this company…";
     const n = ui.instances || 0;
     return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${n > 1 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(n)})</button>` : ""}</span></div>
       <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${n > 1 ? ` · ${esc(n)} instances running` : ""}${ui.uploadsPending ? ` · ${esc(ui.uploadsPending)} uploads queued` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
   }
 
-  async function autopilotStart() {
-    await apSave({ on: true, count: 0, max: AUTOPILOT_MAX, fails: 0, startedAt: Date.now(), reason: "" });
-    logEv("start", `filter: ${settings.filter || "all"}`);
+  async function autopilotStart(mode = "companies") {
+    const discovery = mode === "discovery";
+    await apSave({ on: true, mode, count: 0, found: 0, max: discovery ? DISCOVERY_MAX : AUTOPILOT_MAX, fails: 0, startedAt: Date.now(), reason: "", term: null });
+    logEv("start", discovery ? "mode: discovery" : `filter: ${settings.filter || "all"}`);
     await send({ type: "coord-resume" }); // Start lifts an engine-wide stop (Stop all / access limit) for every instance
     beat();
     render();
+    if (discovery) return autopilotNext();
     if (pageKind() === "company") {
       armWatchdog();
       const r = await maybeCapture(true); // runs autopilotStep when the page is savable
@@ -1018,7 +1028,7 @@
       // Hung check, or a page that never finished loading: scroll first (often enough), else reload (the run
       // continues after it).
       await nudgePage();
-      if (!checkOnScreen() && pageKind() === "company") {
+      if (!checkOnScreen() && (pageKind() === "company" || pageKind() === "list")) {
         const r = await maybeCapture(true);
         if (r) return; // saved: autopilotStep took over
       } else if (checkOnScreen() && (await waitCheckClears(10_000))) {
@@ -1039,14 +1049,19 @@
     const fails = ((tab.autopilot && tab.autopilot.fails) || 0) + 1;
     await apSave({ fails });
     logEv("failed", `${why} (${fails} in a row)`);
-    if (fails >= 12) return autopilotStop(`12 companies in a row failed (last: ${rcs || "?"}, ${why}). Check LBR in this tab, then press Start.`);
-    if (rcs) await send({ type: "skip", rcs }); // so the work list moves on
+    const what = apMode() === "discovery" ? "searches" : "companies";
+    if (fails >= 12) return autopilotStop(`12 ${what} in a row failed (last: ${rcs || "?"}, ${why}). Check LBR in this tab, then press Start.`);
+    if (apMode() === "discovery") {
+      // A search that never gave a savable page: skip the word (the popup's "Reset skipped" brings it back).
+      const term = (tab.autopilot && tab.autopilot.term) || currentSearch();
+      if (term) await send({ type: "sweep-skip", term });
+    } else if (rcs) await send({ type: "skip", rcs }); // so the work list moves on
     if (fails % 3 === 0) {
       const mins = fails >= 6 ? 10 : 2;
-      ui.note = `${fails} companies in a row failed (last: ${rcs || "?"}, ${why}) — pausing ${mins} min, then continuing with other companies.`;
+      ui.note = `${fails} ${what} in a row failed (last: ${rcs || (tab.autopilot && tab.autopilot.term) || "?"}, ${why}) — pausing ${mins} min, then continuing with other ${what}.`;
       return autopilotWaitThenNext(mins * 60_000);
     }
-    ui.note = `Skipped ${rcs || "this company"} (${why}) — going on with another one.`;
+    ui.note = `Skipped ${apMode() === "discovery" ? `"${(tab.autopilot && tab.autopilot.term) || currentSearch()}"` : rcs || "this company"} (${why}) — going on with another one.`;
     await autopilotWaitThenNext();
   }
 
@@ -1103,6 +1118,39 @@
     }
   }
 
+  /** Discovery: a search's results page was sent to the engine — count it, then the next search after a short pause. */
+  async function discoveryStep(r, kind) {
+    await tabReady;
+    if (!autopilotOn() || apBusy) return;
+    apBusy = true;
+    clearTimeout(apWatchdog);
+    try {
+      if (r && !r.ok && ENGINE_DOWN.includes(r.code))
+        return retryLater("saving these results", async () => {
+          lastKey = "";
+          if (!(await maybeCapture(true))) armWatchdog();
+        });
+      if (!r || !r.ok) return autopilotFailed(null, (r && r.error) || "results not saved");
+      engineRetries = 0;
+      const sw = r.sweep;
+      const found = kind === "list" ? Number(r.newNumbers || 0) : r.status === "new" ? 1 : 0;
+      const ap = tab.autopilot || {};
+      const count = (ap.count || 0) + 1;
+      await apSave({ count, found: (ap.found || 0) + found, fails: 0, redirects: 0 });
+      logEv(
+        "searched",
+        kind === "list"
+          ? `"${(sw && sw.term) || currentSearch()}": ${r.companies ?? "?"} companies, ${found} new${sw && sw.capped ? " (list full)" : ""}`
+          : `"${ap.term || ""}": LBR opened ${rcsOfPage()} (exact match) — saved`,
+      );
+      if (count >= (ap.max || DISCOVERY_MAX)) return autopilotStop(`reached ${count} searches (one run). Press Discovery for more.`);
+      const [a, b] = DISCOVERY_PAUSE_MS;
+      await autopilotWaitThenNext(a + Math.random() * (b - a));
+    } finally {
+      apBusy = false;
+    }
+  }
+
   async function autopilotWaitThenNext(ms = 0) {
     const [a, b] = AUTOPILOT_PAUSE_MS;
     apNextAt = Date.now() + (ms || a + Math.random() * (b - a));
@@ -1132,13 +1180,21 @@
   async function autopilotNextInner() {
     if (!autopilotOn()) return;
     await tabReady;
-    const c = await send({ type: "coord-next", id: owner(), done: rcsOfPage(), filter: settings.filter });
+    const discovery = apMode() === "discovery";
+    const c = await send({ type: "coord-next", id: owner(), done: discovery ? null : rcsOfPage(), filter: settings.filter, ...(discovery ? { mode: "discovery" } : {}) });
     if (!autopilotOn()) return;
     // Engine not answering: wait and ask again (never guess a company locally).
     if (!c || !c.ok) return c && c.code === "token" ? autopilotStop(c.error) : retryLater("asking for the next company", autopilotNext);
     engineRetries = 0;
     if (c.stop) return autopilotStop(c.stop, true);
     if (typeof c.instances === "number") ui.instances = c.instances;
+    if (discovery) {
+      if (!c.term) return autopilotStop("no search left to run (name searches and sweep words all done).");
+      if (c.waitMs > 0) await sleep(c.waitMs);
+      if (!autopilotOn()) return;
+      await apSave({ term: c.term, target: null });
+      return void (await send({ type: "open-search-here", term: c.term }));
+    }
     if (!c.rcs) {
       // Nothing free right now (the other instances have the rest): wait, the list frees up as they finish.
       if (++emptyTries <= 5) {
@@ -1217,9 +1273,9 @@
   }, 3000);
 
   // A page opened by the autopilot: guard it, so a page that never becomes savable does not stop the run.
-  if (pageKind() === "company")
+  if (pageKind() === "company" || pageKind() === "list")
     tabReady.then(() => {
-      if (autopilotOn()) armWatchdog();
+      if (autopilotOn() && (pageKind() === "company" || apMode() === "discovery")) armWatchdog();
     });
 
   schedule();

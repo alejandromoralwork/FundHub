@@ -19,7 +19,7 @@ const tags = (c) =>
 
 const DEFAULT_ENGINE = "https://alejandro-code.centralindia.cloudapp.azure.com/engine";
 const DEFAULT_ADMIN = "https://fundhub.lu/admin";
-const DEFAULTS = { engineUrl: DEFAULT_ENGINE, engineToken: "", adminUrl: DEFAULT_ADMIN, enabled: true, autoDocs: false, keepLocalCopy: false, filter: "", sweepMode: false, popupTab: "" };
+const DEFAULTS = { engineUrl: DEFAULT_ENGINE, engineToken: "", adminUrl: DEFAULT_ADMIN, enabled: true, keepLocalCopy: false, filter: "", sweepMode: false, popupTab: "" };
 let cfg = { ...DEFAULTS };
 let view = "setup";
 let tab = "capture";
@@ -64,7 +64,6 @@ chrome.storage.local.get(DEFAULTS, (v) => {
   $("e-admin").value = v.adminUrl;
   chrome.storage.local.get({ uploadBases: [] }, (u) => ($("e-upload").value = (u.uploadBases || []).join("\n")));
   $("enabled").checked = v.enabled;
-  $("autoDocs").checked = v.autoDocs;
   $("keepLocalCopy").checked = v.keepLocalCopy;
   const PRESETS = ["sp", "am", "cssf", "docs"];
   $("filter").value = PRESETS.includes(v.filter) ? v.filter : "";
@@ -147,7 +146,6 @@ $("back").addEventListener("click", () => check());
 
 $("enabled").addEventListener("change", () => { cfg.enabled = $("enabled").checked; store({ enabled: cfg.enabled }); syncLinks(); });
 $("resume").addEventListener("click", () => { $("enabled").checked = true; $("enabled").dispatchEvent(new Event("change")); });
-$("autoDocs").addEventListener("change", () => store({ autoDocs: $("autoDocs").checked }));
 $("keepLocalCopy").addEventListener("change", () => store({ keepLocalCopy: $("keepLocalCopy").checked }));
 
 // ------------------------------------------------------------------ tabs

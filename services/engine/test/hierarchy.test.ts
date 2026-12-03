@@ -139,8 +139,8 @@ test("capture server: only real PDFs are accepted", () => {
 });
 
 test("document filings: investment companies also keep their director / manager filings and resignations", () => {
-  const fund = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected", true, true);
-  const other = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected", true, false);
+  const fund = (type: string, details: string[] = []) => filingWantsDocument(type, details, true, true);
+  const other = (type: string, details: string[] = []) => filingWantsDocument(type, details, true, false);
   assert.equal(fund("Modification relating solely to authorized representatives", ["Administrator(s)/Manager(s)"]), true);
   assert.equal(fund("Modification", ["Daily management delegate(s)"]), true);
   assert.equal(fund("Modification", ["Managing director / Steering committee"]), true);
@@ -177,7 +177,7 @@ test("people track: funds, GPs, HoldCos — never ManCos / AIFMs / service provi
 });
 
 test("document filings: only the useful filing types keep their PDF", () => {
-  const keep = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected");
+  const keep = (type: string, details: string[] = []) => filingWantsDocument(type, details);
   assert.equal(keep("Annual accounts"), true);
   assert.equal(keep("Annual accounts (eCDF)"), true);
   assert.equal(keep("Annual accounts (eCDF) - Article 71 of the law of 19 December 2002"), true);
@@ -202,8 +202,20 @@ test("document filings: only the useful filing types keep their PDF", () => {
   assert.equal(keep("Court order - Bankruptcy"), false);
   assert.equal(keep("Project of merger"), false);
   assert.equal(keep("Investment funds - Management regulations"), true); // the company's latest one…
-  assert.equal(filingWantsDocument("Investment funds - Amended management regulations", [], "selected", false), false); // …not older ones
-  assert.equal(filingWantsDocument("Resignation", [], "all"), true);
+  assert.equal(filingWantsDocument("Investment funds - Amended management regulations", [], false), false); // …not older ones
+  // Struck-off companies: every accounts filing, the latest coordinated articles, nothing else.
+  const struck = (type: string, details: string[] = [], latest = true) => filingWantsDocument(type, details, latest, true, true);
+  assert.equal(struck("Annual accounts", [], false), true); // every year, not only the latest
+  assert.equal(struck("Annual accounts (eCDF)"), true);
+  assert.equal(struck("Consolidated accounts"), true);
+  assert.equal(struck("Coordinated articles of association"), true);
+  assert.equal(struck("Coordinated articles of association", [], false), false); // older articles
+  assert.equal(struck("Registration"), false);
+  assert.equal(struck("Modification", ["Registered office"]), true); // change of domiciliation address
+  assert.equal(struck("End of the domiciliation agreement"), true);
+  assert.equal(struck("Modification", ["Director(s)"]), false);
+  assert.equal(struck("Modification", ["Trade name(s)"]), false);
+  assert.equal(struck("Resignation"), false);
 });
 
 test("document links: signed, short-lived, bound to one document", async () => {

@@ -230,7 +230,7 @@ checklist in the admin (**Operations → Today**) that lists what is due.
 |---|---|---|---|---|---|
 | D1 | **Morning health check** | daily, 5 min | ops | `infra/vm/bin/health.sh`; Admin → Scraping engine → Jobs / Quality | all services active, no failed runs since yesterday, quality checks green, disks under 85% |
 | D2 | **Review queue** | daily, 15–30 min | analyst | Admin → Company intelligence → Review (staging, matches, conflicts, mentions, rejects; later financials) | every queue under its target age (staging under 2 days, conflicts under 7 days) |
-| D3 | **LBR capture session** | 2–3 sessions per week, 45 min | analyst | Chrome extension: active round, filter **CSSF entities**, "Save all documents" on | round progress moves; `pending` registry status for CSSF entities goes down (BI tile 09) |
+| D3 | **LBR capture session** | 2–3 sessions per week, 45 min | analyst | Chrome extension: autopilot Start (it always works in a round; the engine starts the next one by itself) | round progress moves; `pending` registry status for CSSF entities goes down (BI tile 09) |
 | D4 | **Monthly update round** | 1st working day | analyst | console → Capture rounds → New round (update, CSSF entities, skip 20 days) | round closed by the 20th |
 | D5 | **Financials QA** | weekly | analyst | Review → Financials | held statements cleared; 5 random auto-approved ones spot-checked |
 | D6 | **Publish to website** | weekly | owner | Admin → Data pipeline → Publish review | engine proposals accepted or rejected field by field |

@@ -72,7 +72,14 @@ Work in **rounds**. Each round is a list of companies to visit and a record of w
 * The **round** card shows its name, progress and what was found (new / changed / held / unchanged / skipped / new filings / new PDFs). **Held** = the page changed a legal fact (name, address, status, legal form) and waits in Admin → Review; its new filings and their documents are saved on the same visit.
 * The dark **Next company** box has the **Open on LBR →** button.
 * Round buttons: **New round…** (kind, which companies: all / service providers / asset managers / CSSF entities / name, skip-days), **Close round** (archives it), **Reset skipped** (puts skipped and failed companies back in the queue).
-* **Also save every PDF of each company I open**: fetches the documents not saved yet, a few seconds apart.
+* **The work is always in a round (0.14).** When the autopilot asks for a company and no round is active, or the active one has nothing left, the engine starts the next one by itself:
+  - an **initial** round ("Initial pass …") while known companies are not captured yet. Companies found later (search sweep, name searches, new GLEIF / CSSF records) are added to it every 10 minutes;
+  - then **update** rounds ("Update YYYY-MM") of the companies not captured in the last 25 days.
+
+  Companies found later (search sweep, name searches) join the active round within 10 minutes, whatever its kind.
+  A number LBR answers with its home page twice (at least an hour apart) is marked **not found** and leaves the lists for good; once can be a glitch.
+
+  In every round only the PDFs **not saved yet** are fetched, of the kept filing types: a fixed list, decided by the engine (`core/document-scope.ts`), never "all PDFs". Rounds, runs and the run log are kept in the database (see `docs/lbr-capture-system.md` §5).
 * **Up next** (fold-out): the following companies, each with Open or ✕ (skip).
 
 **In the panel on LBR pages:**
@@ -88,7 +95,7 @@ Without an active round, the extension falls back to the list of never-captured 
 
 **Monthly routine:**
 1. Popup → **New round…** → kind **Update**, companies **CSSF entities** (or all), skip **20** days → Start. (Or `npm run engine -- round:start --kind update --scope cssf --skip-days 20`.)
-2. Open any LBR company page → **Autopilot ▶ Start** (or click **Next** yourself). It saves each page, the documents still missing, then the next company; 100 per run.
+2. Open any LBR company page → **Autopilot ▶ Companies** (or click **Next** yourself). It saves each page, the documents still missing, then the next company; 100 per run.
 3. When the round is done: Admin → Review for the **held** companies (approve the legal changes), then **Close round**. The register keeps the month's counts.
 
 ## Search sweep (find the companies FundHub doesn't know yet)
@@ -114,7 +121,7 @@ GLEIF and the CSSF only list part of the RCS. The **search sweep** finds the res
 **Use**
 1. Popup → tab **1 · Find companies** → **Prepare search list** (once). Or run `npm run engine -- sweep:plan` (repeat it now and then to add words from newly known names).
 2. Being on tab 1 makes the panel on LBR pages offer **Next search →** instead of the next company.
-3. Click **Search on LBR →** (or press **Alt+Shift+S**). When the list has loaded, the panel shows the result, for example "fund ✓ done · 199 companies · 23 new to FundHub · +41 words". Then the next one: on the LBR page just press **Space** (or **N**); **X** skips the word. One key per search, no mouse needed — each search is still started by you (LBR's captcha rules out unattended searching).
+3. Click **Search on LBR →** (or press **Alt+Shift+S**). When the list has loaded, the panel shows the result, for example "fund ✓ done · 199 companies · 23 new to FundHub · +41 words". Then the next one: on the LBR page just press **Space** (or **N**); **X** skips the word. One key per search, no mouse needed. Or let the **Discovery autopilot** do it (below).
 4. LBR's check appears as it does for any visitor. Wait for it, then carry on. **Skip** sets a word aside; **Bring back skipped words** (popup → Coverage by RCS prefix) brings them back. Any search you type yourself also counts.
 
 **Merging into the registry.** Each row is stored as source `lbr_bulk` and resolved like any other record:
@@ -124,7 +131,14 @@ GLEIF and the CSSF only list part of the RCS. The **search sweep** finds the res
 
 The list's status ("radiée", "en faillite"…) is recorded. An "unknown" status never overwrites a real one.
 
-Progress: popup (words searched, companies found, numbers known per RCS prefix), or `npm run engine -- sweep:status`.
+**Discovery autopilot (0.14).** The panel's Autopilot card has two buttons: **▶ Companies** (rounds, as before) and **▶ Discovery**. Discovery does no scraping of company pages and saves no PDFs: it only runs the sweep's searches and records each results list (RCS number, name, status).
+1. The tab asks the engine for the next term (`/coord/next` with `mode=discovery`): the pending sweep words, in the sweep's order (Prepare search list first). Each term is claimed by one tab for 3 minutes, so several tabs never search the same word. Searches share the engine's spacing with company opens.
+2. The tab opens LBR's search for that term; the results page is saved and booked as usual (new numbers, words added, list full or not). If LBR jumps straight to one company (exact match), that page is saved instead.
+3. Pause 3–6 s, next term. One run = up to 2,000 searches (`DISCOVERY_MAX`, `DISCOVERY_PAUSE_MS` in `content.js`).
+4. A term whose page never becomes savable, or that LBR redirects to its home page, is skipped (as **X** would) and the run goes on. After 3 failures in a row it pauses 2 min, after 6 it pauses 10 min, at 12 it stops. It also stops on LBR's access limit, an empty word list, or **⏸ Stop**.
+5. New numbers join the active round within 10 minutes, so a later **▶ Companies** run captures them.
+
+Progress: popup (words searched, companies found, numbers known per RCS prefix), the card ("N searches, M new"), run log events `searched`, or `npm run engine -- sweep:status`.
 
 ## Long filings lists and speed
 
@@ -139,12 +153,12 @@ Progress: popup (words searched, companies found, numbers known per RCS prefix),
 
 ## Autopilot (optional)
 
-The panel on an LBR page has an **Autopilot** card. **▶ Start** runs the routine you would otherwise click:
+The panel on an LBR page has an **Autopilot** card. **▶ Companies** runs the routine you would otherwise click:
 
 1. the company page is saved (as always);
-2. **Save all documents**, when the company is in the document scope (key filing types only);
+2. **the missing key documents**, when the company is in the document scope: only the kept filing types, only those not saved yet;
 3. a pause of 5–10 s (`AUTOPILOT_PAUSE_MS` in `content.js`);
-4. the next company of the work list opens **in the same tab** (the active round, or the popup's filter, e.g. *CSSF entities*).
+4. the next company of the round opens **in the same tab**.
 
 It runs while you use other tabs or windows. Keep the LBR tab open and the computer awake (Chrome slows timers in background tabs, so pauses can stretch to about a minute).
 
@@ -170,13 +184,12 @@ The pace and the cap are constants at the top of section 3 in `content.js` (`AUT
 3. When the page has loaded and LBR's check is gone, the page is **saved automatically**: profile and filings. If LBR shows its check, the panel says so; complete it, and saving follows.
 4. **Documents.**
    * Any document you open is saved and linked to its filing.
-   * The panel's **Save all documents of this company** (shown only for companies in the document scope — by default CSSF entities, service providers and every investment-related company (funds, GPs, holdings…), `DOCUMENT_SCOPE` on the engine) opens the remaining **key** documents 4–8 s apart: annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, and modifications of trade name / registered office / auditor / associates / capital (`DOCUMENT_FILINGS` on the engine). Other filings are listed but their PDFs are not saved. It stops on LBR's check, an access limit, or **Stop**.
-   * With the popup switch **Also save every PDF of each company I open** (tab 2), this starts by itself on each company you open.
+   * The panel's **Save the N missing key documents** (shown only for companies in the document scope — CSSF entities, service providers and every investment-related company (funds, GPs, holdings…), `DOCUMENT_SCOPE` on the engine) opens the key documents not saved yet: annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, and modifications of trade name / registered office / auditor / associates / capital; for struck-off companies only accounts, domiciliation / registered-office filings and the latest articles. This list is fixed (`core/document-scope.ts`); there is no option to save every PDF. Other filings are listed but their PDFs are not saved. It stops on LBR's check, an access limit, or **Stop**. The autopilot does the same by itself.
 
 You can stop at any time. The work list skips everything already captured, so the next session continues where you left off.
 
 **Interrupted document runs resume without duplicates.**
-* If you refresh or close the page during **Save all documents**, the run continues by itself when you reopen that company (within 12 h).
+* If you refresh or close the page while the missing documents are being saved, the run continues by itself when you reopen that company (within 12 h).
 * It only requests documents not saved yet.
 * A document that arrives twice is recognised ("already saved — skipped") and is not stored or counted again.
 * **Stop** ends the run for good. Click the button to start it again later.
