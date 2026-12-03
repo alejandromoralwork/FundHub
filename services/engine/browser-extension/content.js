@@ -673,22 +673,26 @@
 
   /** After a document click: nothing on screen (no check, no download) this long → scroll + key presses, repeated. */
   const DOC_NUDGE_MS = 5_000;
+  /** …still nothing this long → click the same document again (once; no request left the page, so no double download). */
+  const DOC_RECLICK_MS = 8_000;
   /** …and still nothing this long → "stalled" (the caller reloads the page). */
   const DOC_STALL_RELOAD_MS = 20_000;
   /**
    * Waits for the clicked document. LBR's certificate check sometimes only appears after page activity: while
    * neither the check nor the document request shows up, the page is nudged (scroll, mouse, keys) every
-   * DOC_NUDGE_MS; after DOC_STALL_RELOAD_MS of that it gives up with "stalled". While the check is on screen or
-   * the document downloads, it just waits (the click's own DOC_WAIT_MS timeout still applies).
+   * DOC_NUDGE_MS; after DOC_RECLICK_MS the document is clicked again (once, `reclick`); after DOC_STALL_RELOAD_MS
+   * it gives up with "stalled". While the check is on screen or the document downloads, it just waits (the
+   * click's own DOC_WAIT_MS timeout still applies).
    * @returns true (arrived), false (timed out / stopped), "stalled".
    */
-  async function waitDocument(got) {
+  async function waitDocument(got, reclick) {
     let result = null;
     got.then((v) => (result = v));
     if (bulk) bulk.docStarted = 0;
     let quietSince = Date.now();
     let lastNudge = Date.now();
     let nudges = 0;
+    let reclicked = false;
     while (result === null) {
       await sleep(400);
       if (result !== null || !bulk || bulk.stop) break;
@@ -697,8 +701,16 @@
         continue;
       }
       if (Date.now() - quietSince >= DOC_STALL_RELOAD_MS) {
-        logEv("stalled", `no certificate check and no document ${DOC_STALL_RELOAD_MS / 1000} s after the click (${nudges} nudges)`);
+        logEv("stalled", `no certificate check and no document ${DOC_STALL_RELOAD_MS / 1000} s after the click (${nudges} nudges${reclicked ? ", clicked again" : ""})`);
         return "stalled";
+      }
+      if (!reclicked && reclick && Date.now() - quietSince >= DOC_RECLICK_MS) {
+        reclicked = true;
+        ui.note = "LBR did not respond — asking for the document again…";
+        render();
+        reclick();
+        lastNudge = Date.now();
+        continue;
       }
       if (Date.now() - lastNudge >= DOC_NUDGE_MS) {
         nudges++;
@@ -707,6 +719,7 @@
       }
     }
     if (result === null) result = await got;
+    if (reclicked && result === true) logEv("reclick", `the document arrived after clicking it again (${nudges} nudges)`);
     return result === true;
   }
 
@@ -781,7 +794,15 @@
         });
         lastClick = { filing, at: Date.now() };
         clickElement(ctl);
-        const ok = await waitDocument(got); // the PDF reached the page (its upload continues in the background)
+        // The PDF reached the page (its upload continues in the background). Re-click: the row as LBR shows it now.
+        const ok = await waitDocument(got, () => {
+          const again = filingRows().find((x) => x.filing === filing);
+          const c2 = again && consultControl(again.row);
+          if (c2) {
+            lastClick = { filing, at: Date.now() };
+            clickElement(c2);
+          }
+        });
         if (!bulk) break pages;
         if (ok === "stalled") {
           // Neither LBR's check nor the document showed up, even after scrolling / key presses: reload the page;
