@@ -82,3 +82,22 @@
 		}
 	}
 }
+
+# FundHub capture receiver, second door: port 8443, HTTP/1.1 only (no HTTP/2), /engine/* only.
+# Over HTTP/2 Chrome sends every PDF upload on ONE connection, which a long, lossy route (PC → Central India,
+# ~140 ms) caps at ~1 Mbit/s. Over HTTP/1.1 Chrome opens up to 6 connections per host:port, so the extension's
+# upload queue (popup → Settings → Extra upload addresses: https://@DOMAIN@:8443/engine) gets more parallel
+# flows. Same Bearer token as on 443. Needs TCP 8443 open in the VM's Azure network security group.
+# See docs/lbr-capture-system.md §7.
+@DOMAIN@:8443 {
+	tls {
+		alpn http/1.1
+	}
+	handle_path /engine/* {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:4477
+	}
+	respond 404
+}

@@ -62,6 +62,7 @@ chrome.storage.local.get(DEFAULTS, (v) => {
   $("s-url").value = $("e-url").value = v.engineUrl;
   $("s-token").value = $("e-token").value = v.engineToken;
   $("e-admin").value = v.adminUrl;
+  chrome.storage.local.get({ uploadBases: [] }, (u) => ($("e-upload").value = (u.uploadBases || []).join("\n")));
   $("enabled").checked = v.enabled;
   $("autoDocs").checked = v.autoDocs;
   $("keepLocalCopy").checked = v.keepLocalCopy;
@@ -135,6 +136,8 @@ $("s-local").addEventListener("click", () => {
 });
 $("e-save").addEventListener("click", async () => {
   await saveConnection($("e-url").value, $("e-token").value, $("e-admin").value);
+  // Extra upload lanes for bg.js's document queue (each address = its own connections).
+  await store({ uploadBases: $("e-upload").value.split(/\s+/).map((x) => x.trim().replace(/\/+$/, "")).filter((x) => /^https?:\/\//.test(x)) });
   $("e-result").textContent = "Testing…";
   const r = await check();
   $("e-result").innerHTML = r.ok ? '<span class="good">✓ Connected</span>' : `<span class="err">${esc(fix(r)[0])}</span>`;

@@ -717,14 +717,24 @@ export async function startCaptureServer() {
         // Older versions: JSON with base64 `data`.
         const raw = /^application\/pdf/i.test(req.headers["content-type"] ?? "");
         const tRead = Date.now();
+        // Extension 0.13+: the PDF gzipped (Content-Encoding: gzip, ~11% fewer bytes on the uplink).
+        const gz = raw && /gzip/i.test(String(req.headers["content-encoding"] ?? ""));
+        const wire = raw ? await readRaw(req) : null;
+        const bytes = wire && gz ? gunzipSync(wire, { maxOutputLength: MAX_BODY }) : wire;
         const body: DocumentBody = raw
-          ? { url: url.searchParams.get("url") ?? "", contentType: "application/pdf", bytes: await readRaw(req), filingNumber: url.searchParams.get("filing") || null, rcs: url.searchParams.get("rcs") || null }
+          ? { url: url.searchParams.get("url") ?? "", contentType: "application/pdf", bytes: bytes!, filingNumber: url.searchParams.get("filing") || null, rcs: url.searchParams.get("rcs") || null }
           : await readJson<DocumentBody>(req);
         if (!(body?.data || body?.bytes?.length) || !body.url?.startsWith(ALLOWED_ORIGIN)) return reply(400, { ok: false, error: "Not an LBR document" });
         const tStore = Date.now();
         const out = await storeDocument(body, blobs);
         // Upload timing (telemetry.ts summarizeUploads): body arrival = the PC's uplink; store = the engine.
         const up: UploadRow = { t: new Date().toISOString(), bytes: body.bytes?.length ?? Math.round(((body.data ?? "").length * 3) / 4), readMs: tStore - tRead, storeMs: Date.now() - tStore, ok: !!out.ok };
+        // Extension 0.13+: bytes on the wire (gzipped), which upload lane (connection) carried it, time queued in the browser.
+        if (wire) up.wireBytes = wire.length;
+        const lane = (url.searchParams.get("lane") ?? "").slice(0, 20);
+        if (lane) up.lane = lane;
+        const queuedMs = Number(url.searchParams.get("qms"));
+        if (Number.isFinite(queuedMs) && queuedMs >= 0) up.queuedMs = Math.round(queuedMs);
         mkdir(logDir, { recursive: true })
           .then(() => appendFile(join(logDir, `uploads-${up.t.slice(0, 10)}.jsonl`), JSON.stringify(up) + "\n"))
           .catch(() => {});

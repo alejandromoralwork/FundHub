@@ -74,3 +74,18 @@ test("uploads: speed, engine time and how busy the uplink was", () => {
   assert.equal(s.lastMinutes[0].docs, 3);
   assert.equal(s.lastMinutes[0].busyPct, 10); // 3 s + 3 s of 60 s
 });
+
+test("uploads: gzip bytes on the wire, lanes and browser queue time (extension 0.13+)", () => {
+  const rows = [
+    { t: "2026-12-03T15:00:10.000Z", bytes: 1_000_000, wireBytes: 900_000, readMs: 1800, storeMs: 40, ok: true, lane: "a", queuedMs: 4000 }, // 4000 kbit/s
+    { t: "2026-12-03T15:00:12.000Z", bytes: 1_000_000, wireBytes: 900_000, readMs: 3600, storeMs: 40, ok: true, lane: "b", queuedMs: 6000 }, // 2000 kbit/s
+    { t: "2026-12-03T15:00:20.000Z", bytes: 400_000, readMs: 1000, storeMs: 40, ok: true }, // older extension: no lane
+  ];
+  const s = summarizeUploads(rows);
+  assert.equal(s.gzipSavedPct, 10);
+  assert.equal(s.queuedMsMedian, 6000); // nearest rank
+  assert.equal(s.byLane.a.kbitPerSecMedian, 4000);
+  assert.equal(s.byLane.b.kbitPerSecMedian, 2000);
+  assert.equal(s.byLane["-"].uploads, 1);
+  assert.equal(s.lastMinutes[0].mb, 2.2); // on the wire: 0.9 + 0.9 + 0.4
+});

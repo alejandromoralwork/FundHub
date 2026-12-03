@@ -70,6 +70,8 @@
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     // busy: the autopilot here is about to open a company itself (asking the engine / waiting its turn).
     if (msg && msg.type === "page-state") reply({ check: checkOnScreen(), limit: limitOnScreen(), busy: apOpening || apNextAt > 0 });
+    // bg.js's upload queue finished one of this tab's documents.
+    if (msg && msg.type === "upload-done") uploadDone(msg);
   });
   /**
    * How long LBR's certificate check may stay on screen before the page is reloaded (it normally lasts ~1 s;
@@ -562,16 +564,30 @@
       const filingNumber = (msg.url.match(FILING_RE) || [])[0] || (Date.now() - lastClick.at < 60_000 ? lastClick.filing : null);
       // The document is in hand: let "Save all documents" click the next one while this one uploads.
       if (bulk && bulk.waitingFor && (!filingNumber || filingNumber === bulk.waitingFor)) bulk.resolve(true);
-      const upload = send({ type: "document", payload: { url: msg.url, contentType: msg.contentType, data: msg.data, filingNumber, rcs: rcsOfPage() } });
-      uploads.add(upload);
-      const r = await upload.finally(() => uploads.delete(upload));
+      // Handed to bg.js's upload queue (answered at once); the upload itself runs there, see uploadDone.
+      const handoff = send({ type: "document", payload: { url: msg.url, contentType: msg.contentType, data: msg.data, filingNumber, rcs: rcsOfPage() } });
+      handoffs.add(handoff);
+      const r = await handoff.finally(() => handoffs.delete(handoff));
       if (r.ok) {
-        if (filingNumber) savedFilings.add(filingNumber);
-        if (ui.company && r.linked && !r.alreadySaved) ui.company.docs_saved += 1;
-        toast(r.alreadySaved ? `<span class="muted">📄 ${esc(filingNumber)} was already saved — skipped</span>` : `<span class="ok">📄 ${esc(filingNumber || "document")} saved${r.linked ? "" : " (not linked to a filing)"}</span>`);
+        if (filingNumber) savedFilings.add(filingNumber); // queued = never requested again from this page
+        ui.uploadsPending = r.pending;
+        toast(`<span class="muted">📄 ${esc(filingNumber || "document")} queued for upload (${esc(r.pending)} in the queue)</span>`);
       } else toast(`<span class="warn">⚠ document: ${esc(r.error)}</span>`);
     }
   });
+  /** One of this tab's documents reached the engine (or was refused). */
+  function uploadDone({ filingNumber, rcs, result: r, pending }) {
+    if (!r) return;
+    if (typeof pending === "number") ui.uploadsPending = pending;
+    if (r.ok) {
+      if (filingNumber) savedFilings.add(filingNumber);
+      if (ui.company && rcs === rcsOfPage() && r.linked && !r.alreadySaved) ui.company.docs_saved += 1;
+      toast(r.alreadySaved ? `<span class="muted">📄 ${esc(filingNumber)} was already saved — skipped</span>` : `<span class="ok">📄 ${esc(filingNumber || "document")} saved${r.linked ? "" : " (not linked to a filing)"}</span>`);
+    } else {
+      if (filingNumber) savedFilings.delete(filingNumber);
+      toast(`<span class="warn">⚠ document ${esc(filingNumber || "")}: ${esc(r.error)}</span>`);
+    }
+  }
 
   // ---------------------------------------------------------------- 3. save all documents of this company
   /**
@@ -612,10 +628,23 @@
   const DOC_PAUSE_MS = [500, 1200];
   /** How long to wait for a clicked document before checking what went wrong (LBR's check can come late). */
   const DOC_WAIT_MS = 30_000;
-  /** Document uploads still on their way to the engine. */
-  const uploads = new Set();
-  /** At most this many uploads at once: more only share the same uplink and time out (HTTP 408). */
-  const MAX_UPLOADS = 2;
+  /** PDFs being handed to bg.js's upload queue (a moment each; the uploads themselves run in bg.js). */
+  const handoffs = new Set();
+  /**
+   * Back-pressure: waits while bg.js's upload queue (shared by every tab) is full, instead of clicking documents
+   * faster than the uplink carries them. Returns at once when the queue has room.
+   */
+  async function waitUploadRoom() {
+    for (let i = 0; ; i++) {
+      const q = await send({ type: "upload-status" });
+      if (!q.ok || !q.full || (bulk && bulk.stop)) return;
+      if (i === 0) {
+        ui.note = `Upload queue full (${q.pending} documents, ${Math.round(q.pendingBytes / 1e6)} MB) — waiting for the uplink…`;
+        render();
+      }
+      await sleep(1000);
+    }
+  }
   const paginator = () => document.querySelector('[id$="_deposit-list-table_paginate"]');
   /** Highest page number shown in the paginator (1 when there is no paginator). */
   const filingPageCount = () => Math.max(1, ...[...(paginator()?.querySelectorAll("span.page") || [])].map((x) => Number(x.textContent.trim()) || 1));
@@ -782,6 +811,9 @@
     // Only the filing types whose document the engine keeps (annual accounts, articles, registration, some modifications).
     const todo = new Set(known.filings.filter((f) => f.has_documents && !f.saved && f.wanted !== false).map((f) => f.filing_number));
     for (const f of savedFilings) todo.delete(f);
+    // Still in bg.js's upload queue (from before a reload): already in hand, not requested again.
+    const inQueue = await send({ type: "queued-filings", rcs });
+    for (const f of (inQueue.ok && inQueue.filings) || []) todo.delete(f);
     if (!todo.size) {
       ui.note = "All key documents of this company are already saved.";
       render();
@@ -822,8 +854,10 @@
           bulk.done++;
           continue;
         }
-        // Back-pressure: wait while the uplink is busy, instead of piling up uploads that then time out.
-        while (uploads.size >= MAX_UPLOADS) await Promise.race([...uploads]);
+        // Back-pressure: wait while the shared upload queue is full.
+        await Promise.allSettled([...handoffs]);
+        await waitUploadRoom();
+        if (ui.note.startsWith("Upload queue full")) ui.note = "";
         if (!row.isConnected || (row.querySelector("td")?.textContent || "").trim() !== filing) {
           todo.add(filing); // the table changed while waiting: pick the row again
           continue;
@@ -848,7 +882,7 @@
         if (ok === "stalled") {
           // Neither LBR's check nor the document showed up, even after scrolling / key presses: reload the page;
           // the run resumes after it (bulkResume), skipping what is saved.
-          await Promise.allSettled([...uploads]);
+          await Promise.allSettled([...handoffs]);
           if (await recoverByReload(`no certificate check and no document within ${currentArm().reloadMs / 1000} s of the click`)) return "reloading";
           ui.note = "No document arrived, even after reloading the page — open one document by hand so the flow can be checked. Stopped.";
           outcome = "error";
@@ -877,7 +911,7 @@
             continue;
           }
           // Still nothing: reload the page; the run resumes after it (bulkResume), skipping what is saved.
-          await Promise.allSettled([...uploads]);
+          await Promise.allSettled([...handoffs]);
           if (await recoverByReload("no document arrived")) return "reloading";
           ui.note = "No document arrived, even after reloading the page — open one document by hand so the flow can be checked. Stopped.";
           outcome = "error";
@@ -888,8 +922,9 @@
       }
       if (bulk.stop || !todo.size || !(await nextFilingsPage())) break;
     }
-    // Wait for the uploads still on their way to the engine before counting.
-    await Promise.allSettled([...uploads]);
+    // The last PDFs handed to the queue (a moment); their uploads go on in bg.js while the next company opens
+    // (the engine keeps a finished company from other windows for 10 min).
+    await Promise.allSettled([...handoffs]);
     // Back to page 1 and mark that state as seen: moving pages is not a change worth saving again.
     if (filingPageCount() > 1) await gotoFirstFilingsPage();
     lastKey = pageKey();
@@ -944,7 +979,7 @@
     const what = bulk ? "saving documents…" : apNextAt ? `next company in ${secs} s` : "saving this company…";
     const n = ui.instances || 0;
     return `<div class="card"><div class="row"><b>Autopilot ● running</b><span><button class="btn ghost" id="apStop">⏸ Stop</button>${n > 1 ? ` <button class="btn ghost" id="apStopAll">⏸ Stop all (${esc(n)})</button>` : ""}</span></div>
-      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${n > 1 ? ` · ${esc(n)} instances running` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
+      <div class="muted">${esc(ap.count || 0)}/${esc(ap.max || AUTOPILOT_MAX)} companies · ${esc(what)}${n > 1 ? ` · ${esc(n)} instances running` : ""}${ui.uploadsPending ? ` · ${esc(ui.uploadsPending)} uploads queued` : ""}${ap.fails ? ` · ${esc(ap.fails)} failed in a row` : ""}</div></div>`;
   }
 
   async function autopilotStart() {

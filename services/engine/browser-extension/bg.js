@@ -43,40 +43,181 @@ async function call(path, body) {
   return res.json();
 }
 
+// ---------------------------------------------------------------- document upload queue (all tabs share it)
+// The PC → VM uplink, not LBR, sets the pace of the documents (docs/lbr-capture-system.md §7: LBR answers a click
+// in ~1.2 s; one upload of 0.6 MB takes many seconds over the single long-distance connection). So the tabs no longer
+// wait for their uploads: a PDF is handed to this queue (kept in IndexedDB, so a service-worker restart loses
+// nothing) and the tab clicks the next document at once. The queue uploads several at a time, gzipped, spread over
+// LANES (separate TCP connections: Chrome keeps credentialed and uncredentialed requests on different connections,
+// and another address — e.g. an HTTP/1.1 port, popup storage `uploadBases` — adds more). Tabs only pause while the
+// queue is full (QUEUE_MAX_BYTES / QUEUE_MAX_ITEMS): back-pressure without piling up uploads that time out.
+const QUEUE_MAX_BYTES = 30_000_000;
+const QUEUE_MAX_ITEMS = 60;
 /**
- * Sends a filing PDF to the engine as raw bytes (25% less than base64 JSON), details in the query string.
- * Retries a network drop, a timeout or an engine restart (3 s, 10 s, 30 s); the PDF is kept in memory meanwhile.
+ * Uploads at once per lane. On the engine address (HTTP/2: every upload of a lane shares one connection) 2 keep that
+ * connection busy. On an extra address that speaks HTTP/1.1 (e.g. the VM's port 8443) each upload gets its own
+ * connection, up to Chrome's 6 per host:port — so 6 uploads at once mean 6 parallel connections.
  */
-async function uploadDocument(p) {
+const PER_LANE = 2;
+const PER_EXTRA_LANE = 6;
+const queue = []; // { id, meta, body: ArrayBuffer, gz, at, tabId, tries }
+let active = 0;
+const inFlight = new Set(); // items uploading now
+const retrying = new Set(); // items waiting to be tried again
+const laneBusy = new Map(); // lane name → uploads running
+let seq = 0;
+
+const idb = new Promise((resolve, reject) => {
+  const r = indexedDB.open("fundhub-uploads", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("q", { keyPath: "id" });
+  r.onsuccess = () => resolve(r.result);
+  r.onerror = () => reject(r.error);
+});
+const idbDo = async (mode, fn) => {
+  const db = await idb;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("q", mode);
+    const out = fn(tx.objectStore("q"));
+    tx.oncomplete = () => resolve(out && "result" in out ? out.result : undefined);
+    tx.onerror = () => reject(tx.error);
+  });
+};
+
+/** The upload lanes: the engine address on two connections, plus any extra address set in storage (uploadBases). */
+async function lanes() {
+  const { base } = await engine();
+  const { uploadBases, uploadLanes } = await chrome.storage.local.get({ uploadBases: [], uploadLanes: 2 });
+  const out = [{ name: "a", base, credentials: "omit", slots: PER_LANE }];
+  if (Number(uploadLanes) !== 1) out.push({ name: "b", base, credentials: "include", slots: PER_LANE });
+  (Array.isArray(uploadBases) ? uploadBases : [])
+    .map((b) => String(b || "").trim().replace(/\/+$/, ""))
+    .filter((b) => /^https?:\/\//.test(b))
+    .forEach((b, i) => out.push({ name: "x" + (i + 1), base: b, credentials: "omit", slots: PER_EXTRA_LANE }));
+  return out;
+}
+
+const queueBytes = () => queue.reduce((a, q) => a + q.body.byteLength, 0);
+const queueState = () => ({ pending: queue.length + active + retrying.size, pendingBytes: queueBytes(), full: queue.length >= QUEUE_MAX_ITEMS || queueBytes() >= QUEUE_MAX_BYTES });
+
+async function gzip(bytes) {
+  try {
+    return { body: await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(), gz: true };
+  } catch (_) {
+    return { body: bytes.buffer, gz: false };
+  }
+}
+
+/** Takes a PDF from a tab: stored, queued, answered at once. */
+async function enqueueDocument(p, tabId) {
   const bin = atob(p.data);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const q = new URLSearchParams({ url: p.url || "" });
-  if (p.filingNumber) q.set("filing", p.filingNumber);
-  if (p.rcs) q.set("rcs", p.rcs);
-  const { base, token } = await engine();
-  const headers = { "Content-Type": "application/pdf", "X-FundHub-Ext": chrome.runtime.getManifest().version };
-  if (token) headers.Authorization = "Bearer " + token;
-  let last = null;
-  for (const wait of [0, 3000, 10000, 30000]) {
-    if (wait) await new Promise((r) => setTimeout(r, wait));
-    try {
-      const res = await fetch(base + "/document?" + q, { method: "POST", headers, body: bytes });
-      if (res.status === 408 || res.status === 502 || res.status === 503 || res.status === 504) {
-        last = { ok: false, code: res.status === 408 ? "timeout" : "down", error: "Upload failed (HTTP " + res.status + ") — retried" };
-        continue;
-      }
-      if (res.status === 401) return { ok: false, code: "token", error: "Engine token missing or wrong — set it in the popup (Settings)" };
-      if (res.status === 413) return { ok: false, code: "toolarge", error: "Document too large for the engine (over 20 MB)" };
-      const ct = res.headers.get("content-type") || "";
-      if (!ct.includes("application/json")) return { ok: false, code: "notengine", error: "Not a FundHub engine at " + base + " (HTTP " + res.status + ")" };
-      return res.json();
-    } catch (err) {
-      last = { ok: false, code: "offline", error: "Cannot reach the engine at " + base + " — retried" };
-    }
-  }
-  return { ...last, error: (last && last.error ? last.error.replace(" — retried", "") : "Upload failed") + " after 4 tries" };
+  const { body, gz } = await gzip(bytes);
+  const item = { id: Date.now() + "-" + seq++, meta: { url: p.url || "", filingNumber: p.filingNumber || null, rcs: p.rcs || null, size: bytes.length }, body, gz, at: Date.now(), tabId: tabId ?? null, tries: 0 };
+  await idbDo("readwrite", (st) => st.put(item)).catch(() => {}); // persistence is best effort
+  queue.push(item);
+  pump();
+  return { ok: true, queued: true, ...queueState() };
 }
+
+/** One upload over one lane. @returns the engine's answer, or { ok: false, code, retry: true } for a passing failure. */
+async function uploadOnce(item, lane) {
+  const q = new URLSearchParams({ url: item.meta.url, lane: lane.name, qms: String(Date.now() - item.at) });
+  if (item.meta.filingNumber) q.set("filing", item.meta.filingNumber);
+  if (item.meta.rcs) q.set("rcs", item.meta.rcs);
+  const { token } = await engine();
+  const headers = { "Content-Type": "application/pdf", "X-FundHub-Ext": chrome.runtime.getManifest().version };
+  if (item.gz) headers["Content-Encoding"] = "gzip";
+  if (token) headers.Authorization = "Bearer " + token;
+  try {
+    const res = await fetch(lane.base + "/document?" + q, { method: "POST", headers, body: item.body, credentials: lane.credentials });
+    if (res.status === 408 || res.status === 502 || res.status === 503 || res.status === 504)
+      return { ok: false, retry: true, code: res.status === 408 ? "timeout" : "down", error: "Upload failed (HTTP " + res.status + ")" };
+    if (res.status === 401) return { ok: false, retry: true, code: "token", error: "Engine token missing or wrong — set it in the popup (Settings)" };
+    if (res.status === 413) return { ok: false, code: "toolarge", error: "Document too large for the engine (over 20 MB)" };
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("application/json")) return { ok: false, retry: true, code: "notengine", error: "Not a FundHub engine at " + lane.base + " (HTTP " + res.status + ")" };
+    return res.json();
+  } catch (err) {
+    return { ok: false, retry: true, code: "offline", error: "Cannot reach the engine at " + lane.base };
+  }
+}
+
+let pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    const ls = await lanes();
+    const free = (l) => l.slots - (laneBusy.get(l.name) || 0);
+    while (queue.length && ls.some((l) => free(l) > 0)) {
+      // The lane with the most free slots (the HTTP/1.1 lane, with its 6, takes most of the load).
+      const lane = ls.reduce((a, b) => (free(b) > free(a) ? b : a));
+      const item = queue.shift();
+      active++;
+      laneBusy.set(lane.name, (laneBusy.get(lane.name) || 0) + 1);
+      inFlight.add(item);
+      runUpload(item, lane).finally(() => {
+        inFlight.delete(item);
+        active--;
+        laneBusy.set(lane.name, laneBusy.get(lane.name) - 1);
+        pump();
+      });
+    }
+  } finally {
+    pumping = false;
+  }
+  keepAlive();
+}
+
+async function runUpload(item, lane) {
+  const r = await uploadOnce(item, lane);
+  if (!r.ok && r.retry) {
+    // Engine down, network drop, timeout: keep the PDF and try again later (3 s, 10 s, 30 s, then every 60 s).
+    item.tries++;
+    const wait = [3000, 10000, 30000][item.tries - 1] || 60000;
+    if (item.tries === 4) coordLog(item, "upload-retry", `${item.meta.filingNumber || "document"}: ${r.error} — still retrying every 60 s`);
+    retrying.add(item);
+    setTimeout(() => {
+      retrying.delete(item);
+      queue.unshift(item);
+      pump();
+    }, wait);
+    return;
+  }
+  await idbDo("readwrite", (st) => st.delete(item.id)).catch(() => {});
+  if (r.ok) {
+    docs++;
+    badge();
+  } else coordLog(item, "upload-failed", `${item.meta.filingNumber || "document"}: ${r.error || "refused"}`);
+  // Tell the tab (if it is still there) so its panel counts the document.
+  if (item.tabId != null) chrome.tabs.sendMessage(item.tabId, { type: "upload-done", filingNumber: item.meta.filingNumber, rcs: item.meta.rcs, result: r, pending: queueState().pending }).catch(() => {});
+}
+
+/** A failed upload in the run log (GET /coord/log): such documents come back later with the work-list filter `docs`. */
+async function coordLog(item, event, detail) {
+  const k = item.tabId != null ? "tab:" + item.tabId : null;
+  const state = k ? (await chrome.storage.session.get(k))[k] || {} : {};
+  call("/coord/log", { id: state.iid || "", rcs: item.meta.rcs, event, detail: String(detail).slice(0, 300) }).catch(() => {});
+}
+
+// A service worker that sits idle is stopped by Chrome: while uploads are pending, an API call every 20 s keeps it up.
+let keepAliveTimer = null;
+function keepAlive() {
+  if (keepAliveTimer || !(queue.length || active)) return;
+  keepAliveTimer = setInterval(() => {
+    if (!(queue.length || active)) return clearInterval(keepAliveTimer), (keepAliveTimer = null);
+    chrome.runtime.getPlatformInfo(() => {});
+  }, 20_000);
+}
+
+// Started again (browser restart, worker stopped): upload what was still queued.
+idbDo("readonly", (st) => st.getAll())
+  .then((items) => {
+    for (const it of (items || []).sort((a, b) => a.at - b.at)) if (!queue.some((q) => q.id === it.id)) queue.push({ ...it, tries: 0 });
+    pump();
+  })
+  .catch(() => {});
 
 /** Opens a URL in the active tab if it is an LBR tab, otherwise in a new tab. */
 async function openLbr(url) {
@@ -220,14 +361,14 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       switch (msg.type) {
         case "capture":
           return reply(await call("/capture", msg.payload));
-        case "document": {
-          const r = await uploadDocument(msg.payload);
-          if (r.ok) {
-            docs++;
-            badge();
-          }
-          return reply(r);
-        }
+        case "document":
+          return reply(await enqueueDocument(msg.payload, sender.tab && sender.tab.id));
+        // Tabs ask before each document click: pause while the upload queue is full.
+        case "upload-status":
+          return reply({ ok: true, ...queueState() });
+        // Filings of a company still waiting in the queue (a reloaded page must not request them again).
+        case "queued-filings":
+          return reply({ ok: true, filings: [...queue, ...inFlight, ...retrying].filter((q) => q.meta.rcs === msg.rcs && q.meta.filingNumber).map((q) => q.meta.filingNumber) });
         case "filings":
           return reply(await call("/filings?rcs=" + encodeURIComponent(msg.rcs)));
         case "next":

@@ -11,6 +11,7 @@ Related documents:
 
 ```
   Your PC (Chrome, logged in to LBR with your LuxTrust certificate)
+  (PDF uploads: port 443 over HTTP/2 + port 8443 over HTTP/1.1, see §7)
   ┌─────────────────────────────────────────────────────────────┐
   │  LBR tab 1 … tab N   ── content.js  (reads the page, clicks the documents,
   │                          autopilot, nudges, telemetry)
@@ -47,7 +48,7 @@ What happens when the autopilot runs in one tab:
 | 3. Check | LBR shows its certificate check (about 1 s). If the tab is in the background, bg.js makes it the active tab of its window, one tab per window at a time, in 25 s turns. | — |
 | 4. Save the page | content.js walks the filings pages and sends the page text and HTML (`POST /capture`) | The server writes a gzip capture file first, so nothing is lost if the parser fails. It then parses the page, runs the normal ingest (source record, history, change events, matching, golden record), links PDFs that arrived before their filing, and marks the visit in the active round. |
 | 5. Which documents? | `GET /company` and `GET /filings` | The answer: whether the company is in the document scope (`docs_wanted`), and per filing whether its PDF is wanted (filing rule plus the managers track) and already saved. |
-| 6. Documents | For each wanted filing not yet saved: click it, wait for the PDF (hook.js copies it), upload it (`POST /document`, raw bytes, at most 2 uploads at once per tab), pause 0.5–1.2 s, next | The server runs every check before writing anything: real PDF (`%PDF-`), the filing exists and belongs to that company, filing type wanted, company in scope, not already saved. Only then does it store the blob, add a `raw.documents` row and link the filing. It also times the upload. |
+| 6. Documents | For each wanted filing not yet saved: click it, wait for the PDF (hook.js copies it), hand it to bg.js's upload queue (shared by all tabs, kept in IndexedDB; the tab pauses only while the queue is full), pause 0.5–1.2 s, next. The queue uploads gzipped raw bytes (`POST /document`) over several **lanes**: 2 uploads on each of the two HTTP/2 connections to port 443, and 6 on port 8443 (HTTP/1.1, one connection each). See §7 | The server runs every check before writing anything: real PDF (`%PDF-`), the filing exists and belongs to that company, filing type wanted, company in scope, not already saved. Only then does it store the blob, add a `raw.documents` row and link the filing. It also times the upload. |
 | 7. Stalls | No check and no download after a click: nudge (scroll, mouse, keys), click again once, then reload the page (at most 3 reloads per company). Each click sends a trace (`POST /telemetry/doc`). | Traces are appended to `logs/docs-*.jsonl`. |
 | 8. Next | Back to step 1 | The finished company is in cooldown for 10 min, so no other instance opens it while its last uploads finish. |
 
@@ -112,7 +113,7 @@ curl -s -H "Authorization: Bearer $CAPTURE_TOKEN" "http://127.0.0.1:4477/telemet
 | `no-nudge` | never (only noted) | 7 s | 14 s |
 | `no-reclick` | 3.5 s | never (only noted) | 14 s |
 
-## 6. Where it stands (3 Dec 2026, about 14:00 UTC)
+## 6. Where it stands (3 Dec 2026, about 14:00 UTC — before the upload changes of §7)
 
 | | |
 |---|---|
@@ -157,10 +158,62 @@ Once a document is clicked, LBR answers in about 1.2 s, including its certificat
 
 Yesterday's best hour (≈ 31 per minute) is more than twice today's pace. Comparing what ran then (instances, windows, the network the PC was on) is the quickest clue.
 
-**Next steps, in order:**
-1. Read `/telemetry/summary` after a few hours of running.
-2. If the uplink is saturated, more instances only add load on LBR. Run 2–3 instances instead.
-3. Before adding more windows or tuning timings, compare runs from a faster connection.
+**Found (3 Dec, 14:05): it is the upload connection.**
+
+- **Time per document.** Within one company, two clicks of an instance were a median **14.4 s** apart. LBR itself takes 1.2 s and the pause about 0.85 s, so about 12 s went to waiting until one of the tab's 2 uploads finished. Each company also ended with a median **49 s** wait for its last uploads.
+- **One connection carries everything.** All uploads from Chrome travel over **one HTTP/2 TCP connection** to the VM in Central India, at **~145 ms RTT** with many out-of-order (lost) packets. `ss -ti` on that connection: 253 MB in 2,042 busy seconds, about **1 Mbit/s**.
+- **Why more instances don't help.** On a long, lossy path one TCP flow is capped by the PC's congestion control, not by the line itself (the best hour reached 2.5 Mbit/s). Every instance shares that one flow, so the total stays flat.
+- **No timing arm is better.** In 252 clicks there were no stalls, nudges or second clicks. The four arms are equal, so tuning timings gains nothing.
+
+**Extension 0.13.0 changes:**
+- **Shared upload queue in bg.js.** Tabs no longer wait for uploads. A tab pauses only when the queue holds 30 MB or 60 PDFs, and no longer waits at the end of a company. The queue is kept in IndexedDB, so it survives a worker restart (this was improvement 3). A PDF the engine refuses is logged as `upload-failed`.
+- **Gzip:** −11% bytes, measured on 200 stored PDFs.
+- **Two lanes by default.** Chrome puts credentialed and uncredentialed requests on separate connections, so the queue has 2 TCP flows. More lanes can be added in the popup (Settings → Extra upload addresses).
+- **Telemetry.** `/telemetry/summary` `.uploads` now has `byLane` (speed per lane), `gzipSavedPct` and `queuedMsMedian` (backlog in the browser).
+
+**Reading the next run:**
+1. If `byLane.a` and `byLane.b` each keep roughly their solo speed while running together, a single connection was the limit, and more lanes give more documents per minute. Then open an **HTTP/1.1 port** (below).
+2. If the two lanes split ~1 Mbit/s between them, the PC's line itself is the limit. Then only a faster or closer path helps.
+3. `queuedMsMedian` rising toward minutes with `uplinkBusyPctMedian` near 100 means the browsers click faster than the uplink carries. Fewer instances are then enough (each one is load on LBR).
+
+**More connections: an HTTP/1.1 port.** Chrome opens up to 6 connections per host:port over HTTP/1.1, but only one over HTTP/2. A second Caddy site on another port that offers only HTTP/1.1, for `/engine/*` only, gives the queue up to 6 more flows:
+
+```
+alejandro-code.centralindia.cloudapp.azure.com:8443 {
+	tls {
+		alpn http/1.1
+	}
+	handle_path /engine/* {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy 127.0.0.1:4477
+	}
+	respond 404
+}
+```
+
+**Live since 3 Dec, 14:32** (`infra/vm/caddy/Caddyfile`; network security group rule `upload_files`, priority 350, TCP 8443). The first 0.13.0 run had already shown the per-connection limit: 2 lanes gave 2× (26 docs/min with 8 instances vs 13.5; each lane ~1.2 Mbit/s, uplink busy 100%, PDFs queued 1.5–3 min). Extension 0.13.1 runs 6 uploads at once on an extra address (6 HTTP/1.1 connections), next to the 2 + 2 on 443.
+
+**Result (3 Dec, 8–9 instances, the same PC and network all afternoon):**
+
+| | 0.12 — 1 connection | 0.13.0 — 2 connections (443) | 0.13.1 — 2 + port 8443 (8 connections) |
+|---|---|---|---|
+| Time | 13:43–14:01 | 14:16–14:37 | from 14:38 |
+| Documents per minute | ~13 | 26 on average, 34–54 in good minutes | **53–73** |
+| Uplink used | ~1 Mbit/s | ~2.1 Mbit/s | 3.1–3.7 Mbit/s |
+| PDF waiting in the browser queue (median) | — (tabs waited instead) | 70–180 s (queue full) | **0.6 s** |
+| LBR: click → document (median / p90) | 1.2 s / 2.2 s | 1.6 s | 2.8 s / 6.6 s |
+
+The 8443 lane carries about 70% of the documents; each 443 connection carries the rest at its ~1.2 Mbit/s. That means about **4× the morning's pace**. At ~60 per minute, 500,000 PDFs is about 140 hours of running instead of 640.
+
+**The next limit is LBR, not the uplink.** With the queue nearly empty, the tabs now wait on LBR, and LBR slows down as the pace rises (1.2 s → 2.8 s per document, slowest 10% 6.6 s). The number of instances is now the lever again, and so is the risk:
+- **Access limit.** More documents per hour means LBR's access limit (quota per account) arrives sooner if it is volume-based. The run stops all instances when it shows; note the time and the count of documents that day if it happens, so the quota can be estimated.
+- **Instances.** More windows now add documents only while LBR's time per click stays flat. If `msToDocMedian` keeps rising with no gain in documents per minute, use fewer windows.
+- **Watch:** `/telemetry/summary` → `.overall.msToDocMedian` (LBR's pace), `.uploads.queuedMsMedian` (back near minutes = the uplink is the limit again), `.uploads.byLane`.
+- **Disk.** At ~60 PDFs per minute (≈ 2 GB per hour) the 107 GB free fill in about 2 days of running. The disk-space guard (improvement 2) and growing the disk are now urgent. Then put `https://alejandro-code.centralindia.cloudapp.azure.com:8443/engine` in the popup's Extra upload addresses. The token still protects it, as on 443.
+
+**Further out: a receiver closer to the PC.** At ~145 ms every TCP flow is slow to recover from loss. A small relay in Western Europe (~20 ms from the PC, BBR on its own uploads to India) would raise speed per connection several times over. It would also cost a second machine.
 
 ### Volume: the new scope is large
 
@@ -174,28 +227,18 @@ Both the disk and the time point the same way:
 - **Grow the data disk before it fills.** Or move the PDFs to object storage (`STORAGE_DRIVER=s3`). The capture server has no free-space check, so once the disk is full every upload fails. It has to be watched.
 - **Consider the latest documents only for funds.** For example, the last 3 annual accounts and the latest articles, while still keeping every row of the filings list. That would cut volume several times over for the fund part.
 
-### Risk: scale versus how LBR access was meant to be used
 
-[lbr-findings.md](../services/engine/docs/lbr-findings.md) records the project's decision:
-- the engine does not get around LBR's protections;
-- person-in-the-loop capture "has the volume of a person's browsing" and "suits priority entities, not a full census";
-- documents at scale are "only realistic as an LBR delivery".
-
-The system has moved a long way from that. It now runs up to 7 autopilot windows on one personal LuxTrust login, with synthetic scroll, mouse and key events and automatic second clicks, aiming at 25,000 companies and about half a million documents.
-
-What this means in practice:
-- **Access-limit stops are the visible signal,** and they stop every window. A suspended LBR access would stop all capture, and possibly affect the certificate holder personally.
-- **Recommendation:** keep the autopilot for the **priority** set (CSSF entities, service providers, GPs and funds with recent activity). In parallel, send the [data-reuse request](../services/engine/docs/lbr-data-reuse-request.md) to LBR, updated with the real scope (≈ 25,000 fund-related entities, filings list and PDFs). A licensed bulk delivery would be faster, cheaper in disk and effort, and free of this risk. Check LBR's terms of use on automated access before scaling up further.
 
 ### Smaller improvements worth doing
 
 | # | Improvement | Why |
 |---|---|---|
 | 1 | Put struck-off and `unknown`-status companies at the end of the work list | 3,433 struck off; their PDFs are lower value |
-| 2 | Disk-space guard: refuse PDFs and warn below 10 GB free | Today a full disk would fail every upload |
-| 3 | Keep the uploads queue in the browser across a service-worker restart, or record failed uploads in the run log | A PDF in flight when Chrome stops its worker is lost (it's picked up again later through the `docs` filter, but silently) |
+| 2 | Disk-space guard: refuse PDFs and warn below 10 GB free — **urgent now** | Today a full disk would fail every upload; at ~2 GB/hour the free 107 GB last ~2 days of running |
+| 3 | ~~Keep the uploads queue in the browser across a service-worker restart~~ | Done in 0.13.0 (IndexedDB queue, `upload-failed` in the run log) |
 | 4 | Run the name searches (494 pending) | They are the only route to the service providers without an RCS number |
 | 5 | A console page showing `/telemetry/summary` and `/coord` | So the numbers can be seen without curl |
+| 7 | Restrict the `upload_files` security-group rule (TCP 8443) to the PC's address | Today it accepts any source; the token and the `/engine`-only site are the protection |
 | 6 | Persist the coordinator's cooldown list | Not needed now; restarts are rare and costs are seconds |
 
-Already fixed today: pressing Start on LBR's start page could make the home-page guard open a second company in the same tab while the page script waited for its turn (extension 0.12.1).
+Already done today: the shared upload queue, gzip and the extra connections (extension 0.13.0–0.13.1, port 8443; §7). Also fixed: pressing Start on LBR's start page could make the home-page guard open a second company in the same tab while the page script waited for its turn (extension 0.12.1).

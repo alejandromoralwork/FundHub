@@ -204,7 +204,20 @@ export function summarize(ts: DocTrace[]) {
 // ------------------------------------------------------------------ uploads (PC → VM)
 
 /** Kind: type alias. One PDF upload as the capture server saw it. */
-export type UploadRow = { t: string; bytes: number; readMs: number; storeMs: number; ok: boolean };
+export type UploadRow = {
+  t: string;
+  /** The PDF's size. */
+  bytes: number;
+  /** Bytes that crossed the uplink (gzipped, extension 0.13+); bytes when absent. */
+  wireBytes?: number;
+  readMs: number;
+  storeMs: number;
+  ok: boolean;
+  /** The upload lane (connection) of the extension's queue, e.g. "a" / "b" (0.13+). */
+  lane?: string;
+  /** How long the PDF waited in the browser's upload queue before its upload started (0.13+). */
+  queuedMs?: number;
+};
 
 /**
  * Kind: function. Upload speed and engine time: is the uplink (or the engine) what limits the documents per
@@ -212,12 +225,14 @@ export type UploadRow = { t: string; bytes: number; readMs: number; storeMs: num
  * the uplink is saturated).
  */
 export function summarizeUploads(rows: UploadRow[]) {
-  const kbps = rows.filter((r) => r.readMs > 0 && r.bytes > 50_000).map((r) => Math.round((r.bytes * 8) / r.readMs)); // kbit/s
+  const wire = (r: UploadRow) => r.wireBytes ?? r.bytes;
+  const kbpsOf = (rs: UploadRow[]) => rs.filter((r) => r.readMs > 0 && wire(r) > 50_000).map((r) => Math.round((wire(r) * 8) / r.readMs)); // kbit/s
+  const kbps = kbpsOf(rows);
   const minutes = new Map<string, { docs: number; bytes: number; busy: [number, number][] }>();
   for (const r of rows) {
     const m = minutes.get(r.t.slice(0, 16)) ?? { docs: 0, bytes: 0, busy: [] };
     m.docs++;
-    m.bytes += r.bytes;
+    m.bytes += wire(r);
     const end = Date.parse(r.t);
     m.busy.push([end - r.readMs, end]);
     minutes.set(r.t.slice(0, 16), m);
@@ -244,7 +259,21 @@ export function summarizeUploads(rows: UploadRow[]) {
     docsPerMinuteMedian: median(perMinute.map((m) => m.docs)),
     mbPerMinuteMedian: median(perMinute.map((m) => m.mb)),
     uplinkBusyPctMedian: median(perMinute.map((m) => m.busyPct)),
+    queuedMsMedian: median(rows.filter((r) => r.queuedMs != null).map((r) => r.queuedMs!)),
+    gzipSavedPct: (() => {
+      const z = rows.filter((r) => r.wireBytes != null);
+      const b = z.reduce((a, r) => a + r.bytes, 0);
+      return b ? Math.round((1 - z.reduce((a, r) => a + r.wireBytes!, 0) / b) * 1000) / 10 : null;
+    })(),
+    // Per lane (connection): if each lane keeps its speed while the lanes run together, one connection was the
+    // limit (not the PC's uplink) — then more lanes (another port / host) mean more documents per minute.
+    byLane: Object.fromEntries(
+      [...new Set(rows.map((r) => r.lane ?? "-"))].map((l) => {
+        const rs = rows.filter((r) => (r.lane ?? "-") === l);
+        return [l, { uploads: rs.length, kbitPerSecMedian: median(kbpsOf(rs)), mb: Math.round(rs.reduce((a, r) => a + wire(r), 0) / 1e4) / 100 }];
+      }),
+    ),
     lastMinutes: perMinute.slice(-15),
-    notes: "uploadKbitPerSec: per PDF over 50 kB. uplinkBusyPct: share of each minute with an upload arriving — near 100 means the PC's uplink is the limit; low with few docs/minute means the browsers (LBR, pauses) are.",
+    notes: "uploadKbitPerSec: per PDF over 50 kB, bytes on the wire. mb / mbPerMinute: bytes on the wire. uplinkBusyPct: share of each minute with an upload arriving — near 100 means the PC's uplink is the limit; low with few docs/minute means the browsers (LBR, pauses) are.",
   };
 }
