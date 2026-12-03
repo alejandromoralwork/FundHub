@@ -22,6 +22,7 @@ All project documentation starts here. Component READMEs stay next to their code
 | Component | Guide |
 |---|---|
 | Scraping engine (sources, pipeline, jobs, schedules, Docker) | [services/engine/README.md](../services/engine/README.md) |
+| LBR capture system: how it works end to end, current state, analysis | [lbr-capture-system.md](lbr-capture-system.md) |
 | LBR capture extension (install, rounds, search sweep) | [services/engine/browser-extension/README.md](../services/engine/browser-extension/README.md) |
 | Azure VM: install script, every config outside the repo, 2FA, restore, data disk | [infra/vm/README.md](../infra/vm/README.md) |
 | LBR access findings · data-reuse request | [lbr-findings.md](../services/engine/docs/lbr-findings.md) · [lbr-data-reuse-request.md](../services/engine/docs/lbr-data-reuse-request.md) |

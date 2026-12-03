@@ -18,7 +18,7 @@
  */
 
 import { Coordinator } from "./coordinator";
-import { cleanTrace, pickArm, summarize, type DocTrace } from "./telemetry";
+import { cleanTrace, pickArm, summarize, summarizeUploads, type DocTrace, type UploadRow } from "./telemetry";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
@@ -622,7 +622,16 @@ export async function startCaptureServer() {
               if (t.t >= since) traces.push(t);
             } catch {}
           }
-        return reply(200, { ok: true, hours, ...summarize(traces) });
+        const uploads: UploadRow[] = [];
+        for (const f of (await readdir(logDir).catch(() => [] as string[])).filter((f) => /^uploads-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f) && f.slice(8, 18) >= since.slice(0, 10)).sort())
+          for (const line of (await readFile(join(logDir, f), "utf8")).split("\n")) {
+            if (!line) continue;
+            try {
+              const u = JSON.parse(line) as UploadRow;
+              if (u.t >= since) uploads.push(u);
+            } catch {}
+          }
+        return reply(200, { ok: true, hours, ...summarize(traces), uploads: summarizeUploads(uploads) });
       }
       if (req.method === "GET" && url.pathname === "/coord/log") {
         const n = Math.min(1000, Number(url.searchParams.get("n")) || 200);
@@ -707,11 +716,18 @@ export async function startCaptureServer() {
         // Extension 0.8.4+: the PDF as raw bytes (25% less to upload than base64 JSON), details in the query.
         // Older versions: JSON with base64 `data`.
         const raw = /^application\/pdf/i.test(req.headers["content-type"] ?? "");
+        const tRead = Date.now();
         const body: DocumentBody = raw
           ? { url: url.searchParams.get("url") ?? "", contentType: "application/pdf", bytes: await readRaw(req), filingNumber: url.searchParams.get("filing") || null, rcs: url.searchParams.get("rcs") || null }
           : await readJson<DocumentBody>(req);
         if (!(body?.data || body?.bytes?.length) || !body.url?.startsWith(ALLOWED_ORIGIN)) return reply(400, { ok: false, error: "Not an LBR document" });
+        const tStore = Date.now();
         const out = await storeDocument(body, blobs);
+        // Upload timing (telemetry.ts summarizeUploads): body arrival = the PC's uplink; store = the engine.
+        const up: UploadRow = { t: new Date().toISOString(), bytes: body.bytes?.length ?? Math.round(((body.data ?? "").length * 3) / 4), readMs: tStore - tRead, storeMs: Date.now() - tStore, ok: !!out.ok };
+        mkdir(logDir, { recursive: true })
+          .then(() => appendFile(join(logDir, `uploads-${up.t.slice(0, 10)}.jsonl`), JSON.stringify(up) + "\n"))
+          .catch(() => {});
         let path = "";
         try {
           path = new URL(body.url).pathname; // logged to learn LBR's document URLs (direct downloads would be faster)

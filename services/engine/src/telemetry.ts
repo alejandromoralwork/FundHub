@@ -13,7 +13,10 @@
  *   - summarize() turns traces into the comparison (GET /telemetry/summary).
  *   TELEMETRY_ARMS (env, e.g. "base" or "base,fast") limits the arms handed out — set it to the winner to stop the
  *   experiment.
- * WHERE IT RUNS: inside the capture server; traces in <data>/engine/logs/docs-YYYY-MM-DD.jsonl.
+ *   - Every PDF upload is timed on the server (UploadRow): how long its bytes took to arrive (the uplink of the PC
+ *     running the browsers → VM; Caddy streams the body) and how long storing it took (the engine itself).
+ * WHERE IT RUNS: inside the capture server; traces in <data>/engine/logs/docs-YYYY-MM-DD.jsonl, uploads in
+ *   uploads-YYYY-MM-DD.jsonl.
  */
 
 /** Kind: type alias. Timings of one arm (ms after the click, counted from the last sign of life). */
@@ -195,5 +198,53 @@ export function summarize(ts: DocTrace[]) {
       "msToDoc: click → document in the page (arrived clicks only). checkMs: how long the certificate check stayed on screen.",
       "throughput: documents per active instance-minute by number of instances running; docsPerMinuteAllInstances is the total rate.",
     ],
+  };
+}
+
+// ------------------------------------------------------------------ uploads (PC → VM)
+
+/** Kind: type alias. One PDF upload as the capture server saw it. */
+export type UploadRow = { t: string; bytes: number; readMs: number; storeMs: number; ok: boolean };
+
+/**
+ * Kind: function. Upload speed and engine time: is the uplink (or the engine) what limits the documents per
+ * minute? Per minute: documents, MB, and the share of the minute some upload was arriving (busyPct near 100 =
+ * the uplink is saturated).
+ */
+export function summarizeUploads(rows: UploadRow[]) {
+  const kbps = rows.filter((r) => r.readMs > 0 && r.bytes > 50_000).map((r) => Math.round((r.bytes * 8) / r.readMs)); // kbit/s
+  const minutes = new Map<string, { docs: number; bytes: number; busy: [number, number][] }>();
+  for (const r of rows) {
+    const m = minutes.get(r.t.slice(0, 16)) ?? { docs: 0, bytes: 0, busy: [] };
+    m.docs++;
+    m.bytes += r.bytes;
+    const end = Date.parse(r.t);
+    m.busy.push([end - r.readMs, end]);
+    minutes.set(r.t.slice(0, 16), m);
+  }
+  const busyPct = (iv: [number, number][]) => {
+    const s = [...iv].sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    let [a, b] = s[0] ?? [0, 0];
+    for (const [x, y] of s.slice(1)) {
+      if (x > b) (total += b - a), ([a, b] = [x, y]);
+      else b = Math.max(b, y);
+    }
+    total += b - a;
+    return Math.min(100, Math.round(total / 600));
+  };
+  const perMinute = [...minutes.entries()].map(([m, v]) => ({ minute: m, docs: v.docs, mb: Math.round(v.bytes / 1e4) / 100, busyPct: busyPct(v.busy) }));
+  return {
+    uploads: rows.length,
+    uploadKbitPerSecMedian: median(kbps),
+    uploadKbitPerSecP10: quantile(kbps, 0.1),
+    readMsMedian: median(rows.map((r) => r.readMs)),
+    storeMsMedian: median(rows.map((r) => r.storeMs)),
+    storeMsP90: quantile(rows.map((r) => r.storeMs), 0.9),
+    docsPerMinuteMedian: median(perMinute.map((m) => m.docs)),
+    mbPerMinuteMedian: median(perMinute.map((m) => m.mb)),
+    uplinkBusyPctMedian: median(perMinute.map((m) => m.busyPct)),
+    lastMinutes: perMinute.slice(-15),
+    notes: "uploadKbitPerSec: per PDF over 50 kB. uplinkBusyPct: share of each minute with an upload arriving — near 100 means the PC's uplink is the limit; low with few docs/minute means the browsers (LBR, pauses) are.",
   };
 }

@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activeArms, ARMS, cleanTrace, pickArm, summarize, type DocTrace } from "../src/telemetry";
+import { activeArms, ARMS, cleanTrace, pickArm, summarize, summarizeUploads, type DocTrace } from "../src/telemetry";
 
 test("arms: all by default, TELEMETRY_ARMS limits them, never empty", () => {
   assert.equal(activeArms("").length, ARMS.length);
@@ -59,4 +59,18 @@ test("summary: outcomes, check times, and actions against their skipped twins", 
       [3, 1],
     ],
   );
+});
+
+test("uploads: speed, engine time and how busy the uplink was", () => {
+  const rows = [
+    { t: "2026-12-03T14:00:10.000Z", bytes: 1_000_000, readMs: 2000, storeMs: 50, ok: true }, // 4000 kbit/s
+    { t: "2026-12-03T14:00:11.000Z", bytes: 500_000, readMs: 2000, storeMs: 70, ok: true }, // overlaps: 08–11 s busy
+    { t: "2026-12-03T14:00:40.000Z", bytes: 250_000, readMs: 3000, storeMs: 30, ok: true },
+  ];
+  const s = summarizeUploads(rows);
+  assert.equal(s.uploads, 3);
+  assert.equal(s.storeMsMedian, 50);
+  assert.equal(s.uploadKbitPerSecMedian, 2000);
+  assert.equal(s.lastMinutes[0].docs, 3);
+  assert.equal(s.lastMinutes[0].busyPct, 10); // 3 s + 3 s of 60 s
 });

@@ -177,7 +177,7 @@ async function redirectedTab(tabId, attempt = 0) {
   // LBR's certificate check or access limit on this page: not a redirect, content.js handles those.
   const page = await chrome.tabs.sendMessage(tabId, { type: "page-state" }).catch(() => null); // null: no content.js there (home page)
   if (page && page.limit) return;
-  if (page && page.check) {
+  if (page && (page.check || page.busy)) {
     redirectTimers.set(tabId, setTimeout(() => redirectedTab(tabId, attempt).catch(() => {}), REDIRECT_WAIT_MS));
     return;
   }

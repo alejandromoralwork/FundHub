@@ -68,7 +68,8 @@
   const limitOnScreen = () => LIMIT_RE.test(text()) || /AccessLimitation/i.test(location.href);
   // bg.js asks before moving an autopilot tab off a non-company page: is LBR's check or access limit showing here?
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-    if (msg && msg.type === "page-state") reply({ check: checkOnScreen(), limit: limitOnScreen() });
+    // busy: the autopilot here is about to open a company itself (asking the engine / waiting its turn).
+    if (msg && msg.type === "page-state") reply({ check: checkOnScreen(), limit: limitOnScreen(), busy: apOpening || apNextAt > 0 });
   });
   /**
    * How long LBR's certificate check may stay on screen before the page is reloaded (it normally lasts ~1 s;
@@ -1082,8 +1083,18 @@
   }
 
   let emptyTries = 0;
+  /** True while autopilotNext is choosing / about to open a company (bg.js then leaves this tab alone). */
+  let apOpening = false;
   /** Asks the engine (the coordinator) for the next company: one that no other instance has. */
   async function autopilotNext() {
+    apOpening = true;
+    try {
+      await autopilotNextInner();
+    } finally {
+      apOpening = false;
+    }
+  }
+  async function autopilotNextInner() {
     if (!autopilotOn()) return;
     await tabReady;
     const c = await send({ type: "coord-next", id: owner(), done: rcsOfPage(), filter: settings.filter });
