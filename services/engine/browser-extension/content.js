@@ -66,6 +66,10 @@
   /** LBR's access-limit (quota) page: the only thing that stops a run for good. */
   const LIMIT_RE = /access limitation/i;
   const limitOnScreen = () => LIMIT_RE.test(text()) || /AccessLimitation/i.test(location.href);
+  // bg.js asks before moving an autopilot tab off a non-company page: is LBR's check or access limit showing here?
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg && msg.type === "page-state") reply({ check: checkOnScreen(), limit: limitOnScreen() });
+  });
   /**
    * How long LBR's certificate check may stay on screen before the page is reloaded (it normally lasts ~1 s;
    * when it hangs, a reload is what clears it).
@@ -927,7 +931,7 @@
       const co = ui.company || {};
       logEv("done", co.docs_wanted === false ? "documents: none — not in the document scope" : `documents: ${outcome}, ${co.docs_saved ?? "?"}/${co.with_docs ?? "?"} saved`);
       const count = ((tab.autopilot && tab.autopilot.count) || 0) + 1;
-      await apSave({ count, fails: 0 });
+      await apSave({ count, fails: 0, redirects: 0 });
       if (count >= ((tab.autopilot && tab.autopilot.max) || AUTOPILOT_MAX)) return autopilotStop(`reached ${count} companies (one run). Press Start for more.`);
       await autopilotWaitThenNext();
     } finally {
@@ -978,6 +982,8 @@
       ui.note = "";
       if (!autopilotOn()) return;
     }
+    // Remembered for bg.js: if LBR redirects this tab to its home page instead, bg.js skips it and opens the next.
+    await apSave({ target: c.rcs, filter: settings.filter || "" });
     await send({ type: "open-here", rcs: c.rcs });
   }
 

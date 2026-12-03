@@ -220,6 +220,7 @@ Run the autopilot in as many tabs, windows or browsers as you like. **The engine
   - the journal (`journalctl -u fundhub-capture | grep 🧭`);
   - `<data>/engine/logs/extension-YYYY-MM-DD.jsonl`;
   - `GET /coord/log?n=200`.
+- **Redirected to LBR's home page (0.11.3):** LBR sometimes answers a company it can't show by sending the tab to its home page, where the extension's page script doesn't run. The background script watches every autopilot tab. If the tab stays for 8 s on an LBR page that isn't a company page, a search list, the certificate check or the access-limit page, it skips the company the tab was sent to and opens the next company from the engine. The run log records it as `redirect`. After 5 such redirects in a row the run stops, because that usually means the LBR login was lost.
 - **See the instances:** `GET /coord` on the engine lists the running instances, their company, their state and when each was last seen.
 
 ### Skipped companies and missing documents (0.8.9)

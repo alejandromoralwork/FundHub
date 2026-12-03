@@ -147,6 +147,70 @@ chrome.tabs.onRemoved.addListener((id, info) => {
     if (w.holder === id) (w.holder = null), nextTurn(info.windowId);
   }
 });
+// ---------------------------------------------------------------- autopilot tab thrown off a company page
+// LBR sometimes answers a company it cannot show with a redirect to its home page (www.lbr.lu/…), where content.js
+// does not run (or has nothing to do), so the run would hang there. bg.js watches the autopilot tabs: one that
+// stays on an LBR page that is not a company page, a search list or the access-limit page for REDIRECT_WAIT_MS
+// skips the company it was sent to (tab state `autopilot.target`) and opens the next one from the coordinator.
+// After REDIRECT_MAX of these in a row (logged out of LBR?) the run stops.
+const REDIRECT_WAIT_MS = 8_000;
+const REDIRECT_MAX = 5;
+const offCompanyPage = (url) =>
+  /^https:\/\/(www\.)?lbr\.lu(\/|$)/i.test(url || "") && !/consult-company\/|consult-search-list|AccessLimitation/i.test(url || "");
+const redirectTimers = new Map(); // tabId → timer
+chrome.tabs.onUpdated.addListener((tabId, info, t) => {
+  if (info.status !== "complete" && !info.url) return;
+  clearTimeout(redirectTimers.get(tabId));
+  redirectTimers.delete(tabId);
+  if (!offCompanyPage(t.url)) return;
+  redirectTimers.set(tabId, setTimeout(() => redirectedTab(tabId).catch(() => {}), REDIRECT_WAIT_MS));
+});
+
+async function redirectedTab(tabId, attempt = 0) {
+  redirectTimers.delete(tabId);
+  const t = await chrome.tabs.get(tabId).catch(() => null);
+  if (!t || !offCompanyPage(t.url)) return; // moved on meanwhile
+  const k = "tab:" + tabId;
+  const state = (await chrome.storage.session.get(k))[k] || {};
+  const ap = state.autopilot || {};
+  if (!ap.on) return;
+  // LBR's certificate check or access limit on this page: not a redirect, content.js handles those.
+  const page = await chrome.tabs.sendMessage(tabId, { type: "page-state" }).catch(() => null); // null: no content.js there (home page)
+  if (page && page.limit) return;
+  if (page && page.check) {
+    redirectTimers.set(tabId, setTimeout(() => redirectedTab(tabId, attempt).catch(() => {}), REDIRECT_WAIT_MS));
+    return;
+  }
+  const save =(patch) => chrome.storage.session.set({ [k]: { ...state, autopilot: { ...ap, ...patch } } });
+  const id = state.iid || "";
+  const target = ap.target || null;
+  const redirects = (ap.redirects || 0) + (attempt ? 0 : 1);
+  const log = (event, detail) => call("/coord/log", { id, rcs: target, event, detail }).catch(() => {});
+  if (!attempt) log("redirect", `LBR sent the tab to ${String(t.url).slice(0, 120)} instead of the company (${redirects} in a row) — moving on`);
+  if (redirects >= REDIRECT_MAX) {
+    const reason = `LBR sent ${redirects} companies in a row to its home page (logged out of LBR?). Check LBR in this tab, then press Start.`;
+    await save({ on: false, reason, redirects: 0 });
+    call("/coord/leave", { id }).catch(() => {});
+    return log("stop", reason);
+  }
+  if (target && !attempt) await call("/skip", { rcs: target }).catch(() => {});
+  const c = await call("/coord/next", { id, done: target, filter: ap.filter || "" }).catch(() => null);
+  if (!c || !c.ok) {
+    if (c && c.code === "token") return save({ on: false, reason: c.error, redirects });
+    // Engine not reachable: try again (up to ~10 min), the tab stays where it is meanwhile.
+    if (attempt < 20) redirectTimers.set(tabId, setTimeout(() => redirectedTab(tabId, attempt + 1).catch(() => {}), 30_000));
+    return save({ redirects });
+  }
+  if (c.stop) return save({ on: false, reason: c.stop, redirects: 0 });
+  if (!c.rcs) {
+    call("/coord/leave", { id }).catch(() => {});
+    return save({ on: false, reason: "the work list is empty.", redirects: 0 });
+  }
+  await save({ target: c.rcs, redirects });
+  if (c.waitMs > 0) await new Promise((r) => setTimeout(r, c.waitMs));
+  await chrome.tabs.update(tabId, { url: COMPANY(c.rcs) });
+}
+
 // 0.9.1: the run state moved from chrome.storage.local (shared by all tabs) to per-tab session state.
 chrome.runtime.onInstalled.addListener(() => chrome.storage.local.remove(["autopilot", "bulkResume", "reloads"]));
 
