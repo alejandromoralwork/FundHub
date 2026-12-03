@@ -1016,6 +1016,20 @@
   // check is on screen, ask bg.js to bring it to the front of its window (one tab per window at a time; the
   // next waiting tab gets its turn when this check clears or after 25 s). Never focuses the window itself.
   let focusAsked = false;
+  // How long each certificate check lasts (run log "check", when over 5 s): shows whether runs are slow because
+  // of the check, and whether hidden tabs wait longer (several tabs of one window take turns as the active tab).
+  let checkSince = 0;
+  let checkHidden = false;
+  setInterval(() => {
+    const onCheck = (autopilotOn() || !!bulk) && checkOnScreen() && !limitOnScreen();
+    if (onCheck && !checkSince) (checkSince = Date.now()), (checkHidden = document.hidden);
+    else if (onCheck && document.hidden) checkHidden = true;
+    else if (!onCheck && checkSince) {
+      const secs = Math.round((Date.now() - checkSince) / 1000);
+      if (secs > 5) logEv("check", `certificate check took ~${secs} s (${checkHidden ? "tab was in the background" : "tab was visible"})`);
+      checkSince = 0;
+    }
+  }, 1000);
   setInterval(() => {
     const stuck = (autopilotOn() || !!bulk) && checkOnScreen() && !limitOnScreen();
     if (stuck && document.hidden) {
