@@ -89,17 +89,39 @@ test("document scope: CSSF non-funds by default; the legacy rule on request", ()
   assert.equal(wantsDocuments(lawFirm, "legacy"), true);
   assert.equal(wantsDocuments(plainGp, "legacy"), true);
   assert.equal(wantsDocuments(manco, "legacy"), false);
+
+  // "invest" (default): the cssf rule plus every investment-related company.
+  const corp = { isServiceProvider: false, fundRole: null, companyKind: "corporate", hasCssf: false };
+  assert.equal(wantsDocuments(manco, "invest"), true);
+  assert.equal(wantsDocuments(lawFirm, "invest"), true);
+  assert.equal(wantsDocuments(cssfFund, "invest"), true); // funds are in now
+  assert.equal(wantsDocuments(plainGp, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "NBSF IV GP SARL" }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Windmill Infrastructure Debt GP S.à r.l." }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "MILANO HOLDINGS S.À R.L." }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Aermont Capital Management S.à r.l." }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Clay Topco S.à r.l." }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Some Name", legalVehicle: "scsp" }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Some Name", fundLaw: "raif" }, "invest"), true);
+  assert.equal(wantsDocuments({ ...corp, name: "Boulangerie Schmit S.à r.l." }, "invest"), false);
+  assert.equal(wantsDocuments({ ...corp, name: "GPS Logistics S.A." }, "invest"), false); // "GP" must be a whole word
+  assert.equal(wantsDocuments({ ...corp, name: "Reinvest Bau S.A." }, "invest"), false); // words start the word
+  // Sub-funds never (no LBR page of their own).
+  assert.equal(wantsDocuments({ ...cssfFund, fundRole: "sub_fund", legalVehicle: "sub_fund", name: "X Fund - Equity" }, "invest"), false);
 });
 
-test("document scope: DOCUMENT_SCOPE selects the rule (default cssf, unknown values fall back to cssf)", () => {
+test("document scope: DOCUMENT_SCOPE selects the rule (default invest, unknown values fall back to invest)", () => {
   const before = process.env.DOCUMENT_SCOPE;
   try {
     delete process.env.DOCUMENT_SCOPE;
-    assert.equal(documentScopeMode(), "cssf");
+    assert.equal(documentScopeMode(), "invest");
     process.env.DOCUMENT_SCOPE = "LEGACY";
     assert.equal(documentScopeMode(), "legacy");
-    process.env.DOCUMENT_SCOPE = "everything";
+    process.env.DOCUMENT_SCOPE = "cssf";
     assert.equal(documentScopeMode(), "cssf");
+    process.env.DOCUMENT_SCOPE = "everything";
+    assert.equal(documentScopeMode(), "invest");
+    assert.ok(documentScopeSql("e", "invest"));
     // Both modes render SQL that never yields null (the extension checks `=== false`).
     assert.ok(documentScopeSql("e", "cssf"));
     assert.ok(documentScopeSql("e", "legacy"));

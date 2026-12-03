@@ -5,7 +5,12 @@
  *   filings list (metadata) but no documents. One rule, used by the capture server (refuses other PDFs), its
  *   status endpoint (the browser extension shows "Save all documents" only in scope) and reports.
  *   The rule is chosen with the env var DOCUMENT_SCOPE (read at call time):
- *   - "cssf" (default): CSSF entities that are not funds — supervised firms, ManCos / AIFMs, banks, financial
+ *   - "invest" (default): the "cssf" rule below PLUS every investment-related company: funds and fund vehicles
+ *     (fund legal forms SICAV / SICAF / SICAR / SCSp / SCS / SCA / FCP, a fund law such as SIF / RAIF), general
+ *     partners (fund role, or "GP" / "general partner" / "commandité" in the name), SPVs and holdings, and names
+ *     that say investment (holding, management, invest, capital, partners, fund, equity, finance, credit, real
+ *     estate, HoldCo / TopCo / BidCo…; INVEST_NAME_WORDS). Sub-funds are left out (they have no LBR page).
+ *   - "cssf": CSSF entities that are not funds — supervised firms, ManCos / AIFMs, banks, financial
  *     institutions, service providers, GPs with a CSSF record — AND every service provider, CSSF-listed or not
  *     (domiciliation agents, accountants, auditors, corporate-services firms…). Funds (umbrellas, sub-funds,
  *     standalone, master / feeder) are left out.
@@ -23,17 +28,42 @@ import { sql, type SQL } from "drizzle-orm";
 import { cssfLinkedSql } from "./registry";
 
 /** Kind: type alias. The available rules. */
-export type DocumentScopeMode = "cssf" | "legacy";
+export type DocumentScopeMode = "invest" | "cssf" | "legacy";
 
 /** Kind: constant. Fund roles that never get documents in "cssf" mode (the fund itself, not its managers / GP). */
 export const FUND_ROLES_WITHOUT_DOCUMENTS = ["umbrella_fund", "standalone_fund", "sub_fund", "master_fund", "feeder_fund"] as const;
 
-/** Kind: function. The active rule (DOCUMENT_SCOPE, default "cssf"; anything unknown falls back to "cssf"). */
+/** Kind: constant. Legal vehicles that are fund forms (core.companies.legal_vehicle). */
+export const FUND_LEGAL_VEHICLES = ["fcp", "sicav", "sicaf", "scsp", "scs", "sca"] as const;
+/** Kind: constant. Fund roles that are investment vehicles around a fund (the "invest" rule takes them in). */
+export const INVEST_FUND_ROLES = ["general_partner", "spv", "holding"] as const;
+/**
+ * Kind: constant. Name words that make a company investment-related (lower case). Each must start a word
+ * ("invest" matches "Investments", not "Reinvest"); those ending in "$" must also end it ("gp", "sif").
+ */
+export const INVEST_NAME_WORDS = [
+  "gp$", "general partner", "commandit", "komplementär",
+  "holding", "holdco", "topco", "bidco", "midco", "finco", "propco", "luxco",
+  "management", "manager", "invest", "capital", "asset", "partner", "fund", "fonds$", "venture", "equity",
+  "financ", "credit", "securiti", "participation", "beteiligung", "patrimo", "wealth", "family office",
+  "real estate", "propert", "sicav", "sicaf", "sicar", "raif", "sif$", "scsp", "spv$",
+] as const;
+/** Kind: constant. INVEST_NAME_WORDS as one case-insensitive regex source, valid in JS and in Postgres (~*). */
+export const INVEST_NAME_PATTERN =
+  "(^|[^a-z0-9])(" + INVEST_NAME_WORDS.map((w) => (w.endsWith("$") ? `${w.slice(0, -1)}([^a-z0-9]|$)` : w)).join("|") + ")";
+const INVEST_NAME_RE = new RegExp(INVEST_NAME_PATTERN, "i");
+/** Kind: function. Does the name say investment (holding, GP, management, fund…)? */
+export const investmentName = (name: string | null | undefined) => !!name && INVEST_NAME_RE.test(name);
+
+/** Kind: function. The active rule (DOCUMENT_SCOPE, default "invest"; anything unknown falls back to "invest"). */
 export function documentScopeMode(): DocumentScopeMode {
-  return process.env.DOCUMENT_SCOPE?.trim().toLowerCase() === "legacy" ? "legacy" : "cssf";
+  const v = process.env.DOCUMENT_SCOPE?.trim().toLowerCase();
+  return v === "legacy" || v === "cssf" ? v : "invest";
 }
 
 const LABELS: Record<DocumentScopeMode, string> = {
+  invest:
+    "CSSF entities, service providers and every investment-related company: funds and fund legal forms (SICAV, SCSp, SCA, RAIF…), GPs, SPVs, holdings, and names such as holding, management, invest, capital, partners",
   cssf: "CSSF entities that are not funds (supervised firms, ManCos / AIFMs, banks) and all service providers",
   legacy: "service providers and fund general partners (GPs)",
 };
@@ -42,19 +72,51 @@ const LABELS: Record<DocumentScopeMode, string> = {
 export const documentScopeLabel = (mode = documentScopeMode()) => LABELS[mode];
 
 /** Kind: type alias. What wantsDocuments() needs to know about a company. */
-export type DocumentScopeInput = { isServiceProvider: boolean | null; fundRole: string | null; companyKind: string | null; hasCssf: boolean };
+export type DocumentScopeInput = {
+  isServiceProvider: boolean | null;
+  fundRole: string | null;
+  companyKind: string | null;
+  hasCssf: boolean;
+  name?: string | null;
+  legalVehicle?: string | null;
+  fundLaw?: string | null;
+};
+
+/** Kind: function. The "invest" addition: funds, fund forms, GPs / SPVs / holdings, investment names; never sub-funds. */
+function investmentRelated(c: DocumentScopeInput): boolean {
+  if (c.fundRole === "sub_fund" || c.legalVehicle === "sub_fund") return false;
+  return (
+    c.companyKind === "fund" ||
+    c.companyKind === "fund_vehicle" ||
+    (FUND_LEGAL_VEHICLES as readonly string[]).includes(c.legalVehicle ?? "") ||
+    !!c.fundLaw ||
+    (INVEST_FUND_ROLES as readonly string[]).includes(c.fundRole ?? "") ||
+    investmentName(c.name)
+  );
+}
 
 /** Kind: function. Does this company get its filing PDFs? (Same rule as documentScopeSql.) */
 export function wantsDocuments(c: DocumentScopeInput, mode = documentScopeMode()): boolean {
   if (mode === "legacy") return !!c.isServiceProvider || c.fundRole === "general_partner";
+  if (mode === "invest" && investmentRelated(c)) return true;
   return (c.hasCssf || !!c.isServiceProvider) && c.companyKind !== "fund" && !(FUND_ROLES_WITHOUT_DOCUMENTS as readonly string[]).includes(c.fundRole ?? "");
 }
 
 /** Kind: function. The same rule as SQL, for a companies alias (default `e`). Never null (the extension checks `=== false`). */
 export function documentScopeSql(alias = "e", mode = documentScopeMode()): SQL {
   if (mode === "legacy") return sql.raw(`(coalesce(${alias}.is_service_provider, false) or coalesce(${alias}.fund_role = 'general_partner', false))`);
-  const roles = FUND_ROLES_WITHOUT_DOCUMENTS.map((r) => `'${r}'`).join(", ");
-  return sql`((${cssfLinkedSql(alias)} or ${sql.raw(`coalesce(${alias}.is_service_provider, false)`)}) and ${sql.raw(`${alias}.company_kind <> 'fund' and coalesce(${alias}.fund_role, '') not in (${roles})`)})`;
+  const list = (xs: readonly string[]) => xs.map((r) => `'${r}'`).join(", ");
+  const roles = list(FUND_ROLES_WITHOUT_DOCUMENTS);
+  const cssf = sql`((${cssfLinkedSql(alias)} or ${sql.raw(`coalesce(${alias}.is_service_provider, false)`)}) and ${sql.raw(`${alias}.company_kind <> 'fund' and coalesce(${alias}.fund_role, '') not in (${roles})`)})`;
+  if (mode === "cssf") return cssf;
+  const a = alias;
+  const invest = sql.raw(
+    `(coalesce(${a}.fund_role, '') <> 'sub_fund' and coalesce(${a}.legal_vehicle, '') <> 'sub_fund' and (` +
+      `${a}.company_kind in ('fund', 'fund_vehicle') or coalesce(${a}.legal_vehicle, '') in (${list(FUND_LEGAL_VEHICLES)})` +
+      ` or ${a}.fund_law is not null or coalesce(${a}.fund_role, '') in (${list(INVEST_FUND_ROLES)})` +
+      ` or coalesce(${a}.canonical_name, '') ~* '${INVEST_NAME_PATTERN.replace(/'/g, "''")}'))`,
+  );
+  return sql`(${invest} or ${cssf})`;
 }
 
 // ------------------------------------------------------------------ which filings get their document

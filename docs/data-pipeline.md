@@ -288,7 +288,8 @@ The LBR filings list is kept for every captured company. The filing PDFs themsel
 
 | `DOCUMENT_SCOPE` | Companies whose PDFs are kept |
 |---|---|
-| `cssf` (default) | CSSF entities that are not funds (ManCos / AIFMs, banks, financial institutions, supervised service providers, GPs with a CSSF record), **plus every service provider without a CSSF record** (domiciliation, accounting, audit, corporate services): about 2,050. Funds (umbrella, sub-fund, standalone, master, feeder) are left out. The work list opens companies in this scope first. |
+| `invest` (default) | the `cssf` rule below **plus every investment-related company**: funds and fund vehicles (`company_kind` fund / fund_vehicle, fund legal forms SICAV / SICAF / SCSp / SCS / SCA / FCP, any fund law such as SIF / RAIF / SICAR), GPs / SPVs / holdings (`fund_role`), and names that say investment: "GP", "general partner", "commandité", holding, HoldCo / TopCo / BidCo…, management, manager, invest, capital, asset, partner(s), fund, venture, equity, financ…, credit, securiti…, participation(s), patrimoine, wealth, real estate, propert… (`INVEST_NAME_WORDS`). Sub-funds are left out (no LBR page). About 25,000 more companies with an RCS number (2026-12-03). The work list opens the `cssf` scope first, then the rest of this one. |
+| `cssf` | CSSF entities that are not funds (ManCos / AIFMs, banks, financial institutions, supervised service providers, GPs with a CSSF record), **plus every service provider without a CSSF record** (domiciliation, accounting, audit, corporate services): about 2,050. Funds (umbrella, sub-fund, standalone, master, feeder) are left out. The work list opens companies in this scope first. |
 | `legacy` | service providers and general partners of funds (`fund_role = general_partner`), the rule before the CSSF run |
 
 Within those companies, only useful **filing types** keep their PDF (`DOCUMENT_FILINGS`, default `selected`; `all` keeps every one):

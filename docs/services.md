@@ -107,7 +107,7 @@ The engine's HTTP service that the Chrome extension talks to: receives LBR pages
 | Operate | code-server: *Terminal → Run Task → Capture server: start / restart / stop / logs*, or `npm run capture:start` / `capture:restart`; logs `journalctl -u fundhub-capture -f` |
 | Token | `npm run capture:token` (reads `services/engine/.env`) |
 | Captures | Also saved as gzip JSON files in `CAPTURES_DIR` (`/srv/fundhub-data/engine/captures` with the data disk, else `services/engine/.engine-data/captures/`); `npm run engine -- rcs:import-captures` re-imports them (`.json` and `.json.gz`) |
-| Documents | Filing PDFs only for the document scope (`DOCUMENT_SCOPE`, default `cssf`: CSSF entities that are not funds); see [data-pipeline.md → Filing documents](data-pipeline.md#filing-documents-pdfs) |
+| Documents | Filing PDFs only for the document scope (`DOCUMENT_SCOPE`, default `invest`: CSSF entities, service providers, funds, GPs and investment-related companies); see [data-pipeline.md → Filing documents](data-pipeline.md#filing-documents-pdfs) |
 
 ## 6. LBR capture extension
 

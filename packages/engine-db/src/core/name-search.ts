@@ -140,7 +140,7 @@ export async function planNameSearches(opts: { managers?: boolean } = {}, tx: En
   const rows = (
     await tx.execute<{ id: string; name: string }>(sql`
       select e.id, e.canonical_name as name from core.companies e
-      where ${documentScopeSql("e")} and ${who} and coalesce(e.status, '') <> 'struck_off' and e.canonical_name is not null
+      where ${documentScopeSql("e", "cssf")} and ${who} and coalesce(e.status, '') <> 'struck_off' and e.canonical_name is not null
         and not exists (select 1 from core.company_identifiers i where i.company_id = e.id and i.scheme = 'rcs')`)
   ).rows;
   let added = 0;

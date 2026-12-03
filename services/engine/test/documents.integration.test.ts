@@ -62,12 +62,20 @@ test("document scope SQL and the RCS existence gate", { skip }, async () => {
       const orphanSub = await mk("orphansub", { companyKind: "fund", fundRole: "sub_fund", legalVehicle: "sub_fund" }, [{ source: "gleif" }]);
       const gone = await mk("gone", { companyKind: "corporate" }, [{ source: "rcs", state: "not_found" }], `B9${tag}4`);
 
-      const scope = async (id: string, mode: "cssf" | "legacy") =>
+      const scope = async (id: string, mode: "invest" | "cssf" | "legacy") =>
         (await tx.execute<{ w: boolean }>(sql`select ${documentScopeSql("e", mode)} as w from core.companies e where e.id = ${id}`)).rows[0].w;
       assert.equal(await scope(manco, "cssf"), true);
       assert.equal(await scope(fund, "cssf"), false);
       assert.equal(await scope(sp, "cssf"), true); // service providers are in scope even without a CSSF record
       assert.equal(await scope(sp, "legacy"), true);
+      assert.equal(await scope(fund, "invest"), true); // funds are investment-related
+      assert.equal(await scope(manco, "invest"), true);
+      const gpByName = await mk("Alpha Credit GP S.à r.l.", { companyKind: "corporate" }, [{ source: "gleif" }]);
+      const bakery = await mk("Boulangerie Schmit S.à r.l.", { companyKind: "corporate" }, [{ source: "gleif" }]);
+      assert.equal(await scope(gpByName, "invest"), true);
+      assert.equal(await scope(gpByName, "cssf"), false);
+      assert.equal(await scope(bakery, "invest"), false);
+      assert.equal(await scope(sub, "invest"), false); // sub-funds never
 
       // The sub-fund hangs under the umbrella; the orphan has no structure.
       const [g] = await tx.insert(companyGroups).values({ key: `${tag}-umbrella`, layer: "fund", kind: "fund_structure", name: "Umbrella", headCompanyId: fund, source: "cssf" }).returning({ id: companyGroups.id });
