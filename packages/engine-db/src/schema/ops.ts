@@ -252,6 +252,53 @@ export const lbrCaptureRoundItems = ops.table(
   (t) => [primaryKey({ columns: [t.roundId, t.rcs] }), index("lbr_capture_round_items_next_idx").on(t.roundId, t.status, t.position)],
 );
 
+/**
+ * Kind: table "ops.lbr_capture_runs". One autopilot run of one browser window (instance): from Start to Stop, in
+ * the round it worked on. Together with the round items (what happened to each company) and the events below, the
+ * record of who captured what, when, and how it ended. `ended_at` null and `last_seen_at` old = the window went
+ * away without stopping (browser closed, PC asleep).
+ */
+export const lbrCaptureRuns = ops.table(
+  "lbr_capture_runs",
+  {
+    id: serial("id").primaryKey(),
+    /** The extension instance (one per tab, kept across its page loads). */
+    instanceId: text("instance_id").notNull(),
+    roundId: integer("round_id").references(() => lbrCaptureRounds.id, { onDelete: "set null" }),
+    startedAt: ts("started_at").notNull().defaultNow(),
+    /** Last check-in (every 10 s while running). */
+    lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+    endedAt: ts("ended_at"),
+    stopReason: text("stop_reason"),
+    companiesDone: integer("companies_done").notNull().default(0),
+    companiesFailed: integer("companies_failed").notNull().default(0),
+    /** New PDFs stored from this run (duplicates and refused ones not counted). */
+    documentsSaved: integer("documents_saved").notNull().default(0),
+    extVersion: text("ext_version"),
+  },
+  (t) => [index("lbr_capture_runs_instance_idx").on(t.instanceId, t.startedAt), index("lbr_capture_runs_round_idx").on(t.roundId)],
+);
+
+/**
+ * Kind: table "ops.lbr_capture_events". The run log of the extension: start, done, failed, taken, redirect, reload,
+ * stalled, upload-failed, stop… (also in logs/extension-*.jsonl). One row per event.
+ */
+export const lbrCaptureEvents = ops.table(
+  "lbr_capture_events",
+  {
+    id: serial("id").primaryKey(),
+    at: ts("at").notNull().defaultNow(),
+    instanceId: text("instance_id"),
+    runId: integer("run_id").references(() => lbrCaptureRuns.id, { onDelete: "set null" }),
+    roundId: integer("round_id").references(() => lbrCaptureRounds.id, { onDelete: "set null" }),
+    rcs: text("rcs"),
+    event: text("event").notNull(),
+    detail: text("detail"),
+    extVersion: text("ext_version"),
+  },
+  (t) => [index("lbr_capture_events_at_idx").on(t.at), index("lbr_capture_events_rcs_idx").on(t.rcs), index("lbr_capture_events_run_idx").on(t.runId)],
+);
+
 /** Kind: constant. States of one word of the LBR search sweep. */
 export const SWEEP_WORD_STATUSES = ["pending", "done", "skipped"] as const;
 

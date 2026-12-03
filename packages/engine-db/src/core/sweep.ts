@@ -17,7 +17,8 @@
  *     phase follows its count, so a word that becomes common moves up.
  *   A word whose list is full is marked "capped": LBR has more companies with it than it shows; they are reached
  *   through their other words.
- *   Nothing here contacts LBR: the person searches, the extension sends the page, this module books it.
+ *   Nothing here contacts LBR: the person (or the extension's Discovery autopilot, which takes the next term
+ *   from /coord/next mode=discovery) searches, the extension sends the page, this module books it.
  * WHERE IT RUNS: on Node.js — engine (capture-server, CLI).
  * TYPESCRIPT YOU WILL SEE HERE: Unicode regexes (\p{L}), `sql` templates, `insert … on conflict`.
  */

@@ -10,14 +10,19 @@
  *     its documents) are saved on the same visit.
  *   Functions: start / close a round, next items, record a visit or a document, skip, reset skipped
  *   ("clean the cycle"), stats and the register of all rounds. One round is active at a time.
+ *   The work is ALWAYS done in a round (ensureRound): when the autopilot asks for a company and no round is active
+ *   (or the active one is finished), the next one starts by itself — initial while companies are not captured yet
+ *   then update rounds. Companies found later (not captured yet) are added to whichever round is active. In every round only the documents not saved yet
+ *   are fetched (the kept filing types: core/document-scope.ts).
  * WHERE IT RUNS: on Node.js — engine (capture-server, CLI) and admin console server actions.
  * TYPESCRIPT YOU WILL SEE HERE: `sql` templates with conditional fragments, `insert … select`.
  */
 
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql, TransactionRollbackError } from "drizzle-orm";
 import { db, type EngineTx } from "../client";
 import { lbrCaptureRoundItems, lbrCaptureRounds, type RoundScope } from "../schema";
 import { cssfLinkedSql } from "./registry";
+import { documentScopeSql } from "./document-scope";
 
 /** Kind: type alias. One company as shown in the extension / admin. */
 export type RoundItemView = {
@@ -61,18 +66,8 @@ export async function startRound(opts: { kind: "initial" | "update"; scope: Roun
   const where = scopeWhere(opts.scope);
 
   if (opts.kind === "initial") {
-    // Known RCS numbers never captured from the RCS, most important first.
-    await tx.execute(sql`
-      insert into ops.lbr_capture_round_items (round_id, rcs, position)
-      select ${round.id}, rcs, row_number() over (order by tier desc, sp desc, am desc, rcs)
-      from (
-        select distinct on (i.value) i.value as rcs, e.tier, e.is_service_provider as sp, (e.company_kind = 'asset_manager') as am
-        from core.company_identifiers i join core.companies e on e.id = i.company_id
-        where i.scheme = 'rcs' and i.value !~ '^A'
-          and not exists (select 1 from staging.source_records s where s.source = 'rcs' and s.external_id = i.value and s.state in ('found', 'not_found'))
-          ${where}
-        order by i.value
-      ) q`);
+    // Known RCS numbers never captured from the RCS, most important first (the work list's order).
+    await addUncaptured(round.id, opts.scope, tx);
   } else {
     // Companies already captured. Most likely to have changed first: another source changed since the last RCS
     // capture, then recent filers, then tier / service providers.
@@ -97,6 +92,79 @@ export async function startRound(opts: { kind: "initial" | "update"; scope: Roun
   }
   const [{ n }] = (await tx.execute<{ n: number }>(sql`select count(*)::int as n from ops.lbr_capture_round_items where round_id = ${round.id}`)).rows;
   return { round, items: n };
+}
+
+/**
+ * Kind: async function. Adds to a round the known RCS numbers not captured yet and not in it (all of them when an
+ * initial round is new; later, in any round, the companies found since — search sweep, name searches, new GLEIF /
+ * CSSF records).
+ * Order: CSSF entities and service providers, then the rest of the document scope, tier, service provider, asset
+ * manager, RCS number — the same as the work list without a round. @returns how many were added.
+ */
+export async function addUncaptured(roundId: number, scope: RoundScope = { filter: "all" }, tx: EngineTx = db) {
+  const res = await tx.execute(sql`
+    insert into ops.lbr_capture_round_items (round_id, rcs, position)
+    select ${roundId}, rcs, coalesce((select max(position) from ops.lbr_capture_round_items where round_id = ${roundId}), 0)
+             + row_number() over (order by cssf desc, docs desc, tier desc nulls last, sp desc, am desc, rcs)
+    from (
+      select distinct on (i.value) i.value as rcs, e.tier, e.is_service_provider as sp, (e.company_kind = 'asset_manager') as am,
+             ${documentScopeSql("e", "cssf")} as cssf, ${documentScopeSql("e")} as docs
+      from core.company_identifiers i join core.companies e on e.id = i.company_id
+      where i.scheme = 'rcs' and i.value !~ '^A'
+        and not exists (select 1 from staging.source_records s where s.source = 'rcs' and s.external_id = i.value and s.state in ('found', 'not_found'))
+        and not exists (select 1 from ops.lbr_capture_round_items it where it.round_id = ${roundId} and it.rcs = i.value)
+        ${scopeWhere(scope)}
+      order by i.value
+    ) q`);
+  return res.rowCount ?? 0;
+}
+
+/** Kind: async function. Pending companies of a round. */
+async function pendingCount(roundId: number, tx: EngineTx = db) {
+  const [{ n }] = (await tx.execute<{ n: number }>(sql`select count(*)::int as n from ops.lbr_capture_round_items where round_id = ${roundId} and status = 'pending'`)).rows;
+  return n;
+}
+
+/** An empty round is rolled back (nothing left behind); any other error is real. */
+const emptyRound = (err: unknown) => {
+  if (err instanceof TransactionRollbackError) return null;
+  throw err;
+};
+
+/** Kind: constant. An automatic update round leaves out companies captured in the last this many days. */
+export const AUTO_UPDATE_SKIP_DAYS = 25;
+
+/**
+ * Kind: async function. Makes sure a round with work in it is active, starting the next one when needed:
+ * - the active round still has pending companies → it;
+ * - an active round with none left → first add companies found since (addUncaptured); if none, close it;
+ * - no active round → a new initial round ("Initial pass") while known companies are not captured yet, otherwise
+ *   an update round ("Update YYYY-MM") of companies not captured in the last AUTO_UPDATE_SKIP_DAYS days.
+ * @returns the round, and whether it was started now; round null when there is nothing to do (everything
+ *   captured recently) — then no empty round is left behind.
+ */
+export async function ensureRound(): Promise<{ round: typeof lbrCaptureRounds.$inferSelect | null; started: boolean; closed: string | null }> {
+  let closed: string | null = null;
+  const r = await activeRound();
+  if (r) {
+    if ((await pendingCount(r.id)) > 0) return { round: r, started: false, closed };
+    if ((await addUncaptured(r.id, r.scope)) > 0) return { round: r, started: false, closed };
+    await closeRound();
+    closed = r.name;
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const initial = await db.transaction(async (tx) => {
+    const out = await startRound({ kind: "initial", scope: { filter: "all" }, name: `Initial pass ${day}`, actor: "auto" }, tx);
+    if (!out.items) tx.rollback();
+    return out.round;
+  }).catch(emptyRound);
+  if (initial) return { round: initial, started: true, closed };
+  const update = await db.transaction(async (tx) => {
+    const out = await startRound({ kind: "update", scope: { filter: "all", skipCapturedWithinDays: AUTO_UPDATE_SKIP_DAYS }, name: `Update ${day.slice(0, 7)}`, actor: "auto" }, tx);
+    if (!out.items) tx.rollback();
+    return out.round;
+  }).catch(emptyRound);
+  return { round: update, started: !!update, closed };
 }
 
 /** Kind: async function. Closes the active round (pending items stay recorded as not visited). */

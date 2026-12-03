@@ -78,6 +78,13 @@
       "when": 1796233411795,
       "tag": "0010_lbr_name_searches",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796319229251,
+      "tag": "0011_lbr_capture_runs",
+      "breakpoints": true
     }
   ]
 }

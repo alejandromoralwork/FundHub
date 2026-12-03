@@ -15,12 +15,15 @@
  *     (domiciliation agents, accountants, auditors, corporate-services firms…). Funds (umbrellas, sub-funds,
  *     standalone, master / feeder) are left out.
  *   - "legacy": service providers and fund general partners (the rule before the CSSF run).
- *   Within a company in scope, only some FILING TYPES are worth their PDF (DOCUMENT_FILINGS, default "selected"):
+ *   Within a company in scope, only some FILING TYPES are worth their PDF — one fixed list, no switch to keep "all":
  *   annual accounts and consolidated accounts (all variants), coordinated articles of association, registration, and modifications whose
  *   details include trade name(s), registered office, the person(s) in charge of checking the accounts
  *   (auditor), associate(s) or social capital; end of domiciliation agreements; dissolution / liquidation filings;
  *   FCP management regulations: only the company's most recent one (LATEST_ONLY_KEYWORDS). Modifications that only change directors / signatories, signature lists, resignations, NACE
- *   updates… keep their filing row but not the document. "all" keeps every document.
+ *   updates… keep their filing row but not the document.
+ *   Struck-off companies ("radiée", core.companies.status = 'struck_off'): only their annual and consolidated
+ *   accounts, their domiciliation filings and registered-office changes (all of these every year), and their most
+ *   recent coordinated articles of association; no other filing keeps its PDF.
  * WHERE IT RUNS: engine workers, capture server, admin console.
  */
 
@@ -163,11 +166,6 @@ export function investmentRelatedSql(a = "e"): SQL {
 
 // ------------------------------------------------------------------ which filings get their document
 
-/** Kind: function. The active filing rule (DOCUMENT_FILINGS: "selected" (default) or "all"). */
-export function documentFilingsMode(): "selected" | "all" {
-  return process.env.DOCUMENT_FILINGS?.trim().toLowerCase() === "all" ? "all" : "selected";
-}
-
 /**
  * Kind: constant. Filing types (lower case, as LBR writes them, English or French) whose document is kept.
  * Prefixes cover the variants ("Annual accounts (eCDF)", "Annual accounts (eCDF) - Article 71 …").
@@ -205,10 +203,8 @@ const MODIFICATION_DETAILS = [
 
 /** Kind: function. Human wording of the filing rule (extension, errors). */
 export const documentFilingsLabel = () =>
-  documentFilingsMode() === "all"
-    ? "all filings"
-    : "annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, the latest FCP management regulations of each company, and modifications of trade name / registered office / auditor / associates / capital" +
-      (peopleFilingsOn() ? "; for investment funds, GPs, HoldCos / SPVs and related vehicles (not ManCos / AIFMs / service providers) also changes of directors / managers / daily management, and resignations" : "");
+  "annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, the latest FCP management regulations of each company, and modifications of trade name / registered office / auditor / associates / capital" +
+  (peopleFilingsOn() ? "; for investment funds, GPs, HoldCos / SPVs and related vehicles (not ManCos / AIFMs / service providers) also changes of directors / managers / daily management, and resignations" : "");
 
 /**
  * Kind: constant. For the people track (peopleTrack: funds, GPs, HoldCos / SPVs…; "invest" scope only), the filings about
@@ -232,6 +228,24 @@ export function isPeopleFiling(type: string, details: string[] = []): boolean {
   return details.some((d) => PEOPLE_DETAIL_KEYWORDS.some((k) => d.toLowerCase().includes(k)));
 }
 
+/** Kind: function. Annual or consolidated accounts, any variant ("Annual accounts (eCDF)"…). */
+export const isAccountsType = (type: string) => FILING_TYPE_PREFIXES.some((p) => type.trim().toLowerCase().startsWith(p));
+/** Kind: constant. Coordinated articles of association (English / French). */
+const ARTICLES_TYPES = ["coordinated articles of association", "statuts coordonnés"];
+/** Kind: function. Coordinated articles of association? */
+export const isArticlesType = (type: string) => ARTICLES_TYPES.includes(type.trim().toLowerCase());
+/** Kind: constant. Modification details that are a change of registered office (domiciliation address). */
+const OFFICE_DETAILS = ["registered office", "siège social"];
+/**
+ * Kind: function. A domiciliation filing (start / end of a domiciliation agreement: "domiciliation" in the type or
+ * a detail) or a modification of the registered office.
+ */
+export const isDomiciliationFiling = (type: string, details: string[] = []) => {
+  const t = type.trim().toLowerCase();
+  const ds = details.map((d) => d.trim().toLowerCase());
+  return t.includes("domiciliation") || ds.some((d) => d.includes("domiciliation")) || (t.startsWith("modification") && ds.some((d) => OFFICE_DETAILS.includes(d)));
+};
+
 /** Kind: function. Are the people filings of investment companies kept? Only with the "invest" company scope. */
 export const peopleFilingsOn = () => documentScopeMode() === "invest";
 
@@ -240,8 +254,15 @@ export const peopleFilingsOn = () => documentScopeMode() === "invest";
  * regulations), whether no newer filing of that family exists for the company (the SQL rule checks it itself).
  * `investmentCompany`: the company is in the people track (peopleTrack) and people filings are on.
  */
-export function filingWantsDocument(type: string, details: string[] = [], mode = documentFilingsMode(), isLatestOfFamily = true, investmentCompany = false): boolean {
-  if (mode === "all") return true;
+export function filingWantsDocument(
+  type: string,
+  details: string[] = [],
+  isLatestOfFamily = true,
+  investmentCompany = false,
+  /** The company is struck off (for articles, `isLatestOfFamily` then says whether no newer articles exist). */
+  struckOff = false,
+): boolean {
+  if (struckOff) return isAccountsType(type) || isDomiciliationFiling(type, details) || (isArticlesType(type) && isLatestOfFamily);
   if (investmentCompany && isPeopleFiling(type, details)) return true;
   if (isLatestOnlyType(type)) return isLatestOfFamily;
   const t = type.trim().toLowerCase();
@@ -255,10 +276,30 @@ const lit = (v: string) => `'${v.replace(/'/g, "''")}'`;
 
 /**
  * Kind: function. The same rule as SQL, for a clean.filings alias (default `f`). Never null. `people`: also keep the
- * director / manager filings of investment-related companies (default: on with the "invest" scope).
+ * director / manager filings of investment-related companies (default: on with the "invest" scope). `struckOffRule`:
+ * false only to ask "would this be kept for an active company?" (the capture server's refusal message).
  */
-export function filingDocumentSql(alias = "f", mode = documentFilingsMode(), people = peopleFilingsOn()): SQL {
-  if (mode === "all") return sql.raw("true");
+export function filingDocumentSql(alias = "f", people = peopleFilingsOn(), struckOffRule = true): SQL {
+  const kept = keptSql(alias, people);
+  if (!struckOffRule) return kept;
+  // Struck-off company: every annual / consolidated accounts filing, every domiciliation filing and registered-office
+  // change, and its latest coordinated articles (by date, then number); nothing else.
+  const t = (a: string) => `lower(trim(${a}.type))`;
+  const b = `${alias}_so`;
+  const accounts = `(${FILING_TYPE_PREFIXES.map((p) => `${t(alias)} like ${lit(p + "%")}`).join(" or ")})`;
+  const domiciliation =
+    `(${t(alias)} like '%domiciliation%' or exists (select 1 from jsonb_array_elements_text(${alias}.details) sod where lower(sod) like '%domiciliation%')` +
+    ` or (${t(alias)} like 'modification%' and exists (select 1 from jsonb_array_elements_text(${alias}.details) sod where lower(trim(sod)) in (${OFFICE_DETAILS.map(lit).join(", ")}))))`;
+  const articles = (a: string) => `${t(a)} in (${ARTICLES_TYPES.map(lit).join(", ")})`;
+  const latestArticles =
+    `(${articles(alias)} and not exists (select 1 from clean.filings ${b} where ${b}.source_record_id = ${alias}.source_record_id and ${b}.has_documents and ${articles(b)}` +
+    ` and (coalesce(${b}.filing_date, '0001-01-01'::date), ${b}.filing_number) > (coalesce(${alias}.filing_date, '0001-01-01'::date), ${alias}.filing_number)))`;
+  const struck = `exists (select 1 from staging.source_records sos join core.companies soe on soe.id = sos.company_id where sos.id = ${alias}.source_record_id and soe.status = 'struck_off')`;
+  return sql`(case when ${sql.raw(struck)} then ${sql.raw(`(${accounts} or ${domiciliation} or ${latestArticles})`)} else ${kept} end)`;
+}
+
+/** Kind: function. The filing rule without the struck-off reduction. */
+function keptSql(alias: string, people: boolean): SQL {
   const base = filingBaseSql(alias);
   if (!people) return base;
   const t = `lower(trim(${alias}.type))`;
