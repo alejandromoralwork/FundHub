@@ -138,6 +138,23 @@ test("capture server: only real PDFs are accepted", () => {
   assert.equal(isPdf(Buffer.alloc(0)), false);
 });
 
+test("document filings: investment companies also keep their director / manager filings and resignations", () => {
+  const fund = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected", true, true);
+  const other = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected", true, false);
+  assert.equal(fund("Modification relating solely to authorized representatives", ["Administrator(s)/Manager(s)"]), true);
+  assert.equal(fund("Modification", ["Daily management delegate(s)"]), true);
+  assert.equal(fund("Modification", ["Managing director / Steering committee"]), true);
+  assert.equal(fund("Modification", ["Administrateur(s)/Gérant(s)"]), true);
+  assert.equal(fund("Resignation", ["Administrator(s)/Manager(s)"]), true);
+  assert.equal(fund("Démission"), true);
+  assert.equal(fund("Authorized signature list"), false);
+  assert.equal(fund("NACE code update"), false);
+  // Other companies keep the old rule.
+  assert.equal(other("Modification relating solely to authorized representatives", ["Administrator(s)/Manager(s)"]), false);
+  assert.equal(other("Resignation", ["Administrator(s)/Manager(s)"]), false);
+  assert.equal(other("Modification", ["Registered office"]), true);
+});
+
 test("document filings: only the useful filing types keep their PDF", () => {
   const keep = (type: string, details: string[] = []) => filingWantsDocument(type, details, "selected");
   assert.equal(keep("Annual accounts"), true);

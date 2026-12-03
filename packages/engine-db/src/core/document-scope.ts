@@ -83,7 +83,7 @@ export type DocumentScopeInput = {
 };
 
 /** Kind: function. The "invest" addition: funds, fund forms, GPs / SPVs / holdings, investment names; never sub-funds. */
-function investmentRelated(c: DocumentScopeInput): boolean {
+export function investmentRelated(c: DocumentScopeInput): boolean {
   if (c.fundRole === "sub_fund" || c.legalVehicle === "sub_fund") return false;
   return (
     c.companyKind === "fund" ||
@@ -109,14 +109,18 @@ export function documentScopeSql(alias = "e", mode = documentScopeMode()): SQL {
   const roles = list(FUND_ROLES_WITHOUT_DOCUMENTS);
   const cssf = sql`((${cssfLinkedSql(alias)} or ${sql.raw(`coalesce(${alias}.is_service_provider, false)`)}) and ${sql.raw(`${alias}.company_kind <> 'fund' and coalesce(${alias}.fund_role, '') not in (${roles})`)})`;
   if (mode === "cssf") return cssf;
-  const a = alias;
-  const invest = sql.raw(
+  return sql`(${investmentRelatedSql(alias)} or ${cssf})`;
+}
+
+/** Kind: function. investmentRelated() as SQL, for a companies alias. Never null. */
+export function investmentRelatedSql(a = "e"): SQL {
+  const list = (xs: readonly string[]) => xs.map((r) => `'${r}'`).join(", ");
+  return sql.raw(
     `(coalesce(${a}.fund_role, '') <> 'sub_fund' and coalesce(${a}.legal_vehicle, '') <> 'sub_fund' and (` +
       `${a}.company_kind in ('fund', 'fund_vehicle') or coalesce(${a}.legal_vehicle, '') in (${list(FUND_LEGAL_VEHICLES)})` +
       ` or ${a}.fund_law is not null or coalesce(${a}.fund_role, '') in (${list(INVEST_FUND_ROLES)})` +
       ` or coalesce(${a}.canonical_name, '') ~* '${INVEST_NAME_PATTERN.replace(/'/g, "''")}'))`,
   );
-  return sql`(${invest} or ${cssf})`;
 }
 
 // ------------------------------------------------------------------ which filings get their document
@@ -165,14 +169,42 @@ const MODIFICATION_DETAILS = [
 export const documentFilingsLabel = () =>
   documentFilingsMode() === "all"
     ? "all filings"
-    : "annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, the latest FCP management regulations of each company, and modifications of trade name / registered office / auditor / associates / capital";
+    : "annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, the latest FCP management regulations of each company, and modifications of trade name / registered office / auditor / associates / capital" +
+      (peopleFilingsOn() ? "; for funds, GPs and other investment companies also changes of directors / managers / daily management, and resignations" : "");
+
+/**
+ * Kind: constant. For investment-related companies (funds, GPs, holdings…; "invest" scope only), the filings about
+ * the people who run them are kept too: the directors / managers / daily-management delegates show whether a fund
+ * administrator's or domiciliation agent's staff sit on the fund's or GP's board. Matched as parts of a filing
+ * detail, English and French LBR wording…
+ */
+export const PEOPLE_DETAIL_KEYWORDS = [
+  "administrator(s)/manager(s)", "manager(s)", "daily management", "managing director", "steering committee",
+  "management board", "supervisory board", "chairman", "director(s)", "power to commit", "permanent representative",
+  "administrateur", "gérant", "gestion journalière", "directoire", "conseil de surveillance", "pouvoir d'engager",
+  "représentant(s) permanent", "autorisée(s) à gérer",
+] as const;
+/** Kind: constant. …and these filing types (prefixes): a director's / manager's resignation. */
+export const PEOPLE_FILING_TYPES = ["resignation", "démission"] as const;
+
+/** Kind: function. Is this a filing about the company's directors / managers? */
+export function isPeopleFiling(type: string, details: string[] = []): boolean {
+  const t = type.trim().toLowerCase();
+  if (PEOPLE_FILING_TYPES.some((p) => t.startsWith(p))) return true;
+  return details.some((d) => PEOPLE_DETAIL_KEYWORDS.some((k) => d.toLowerCase().includes(k)));
+}
+
+/** Kind: function. Are the people filings of investment companies kept? Only with the "invest" company scope. */
+export const peopleFilingsOn = () => documentScopeMode() === "invest";
 
 /**
  * Kind: function. Is this filing's document worth keeping? `isLatestOfFamily`: for latest-only types (management
  * regulations), whether no newer filing of that family exists for the company (the SQL rule checks it itself).
+ * `investmentCompany`: the company is investment-related (investmentRelated) and people filings are on.
  */
-export function filingWantsDocument(type: string, details: string[] = [], mode = documentFilingsMode(), isLatestOfFamily = true): boolean {
+export function filingWantsDocument(type: string, details: string[] = [], mode = documentFilingsMode(), isLatestOfFamily = true, investmentCompany = false): boolean {
   if (mode === "all") return true;
+  if (investmentCompany && isPeopleFiling(type, details)) return true;
   if (isLatestOnlyType(type)) return isLatestOfFamily;
   const t = type.trim().toLowerCase();
   if (FILING_TYPE_PREFIXES.some((p) => t.startsWith(p)) || FILING_TYPES_EXACT.includes(t)) return true;
@@ -183,9 +215,23 @@ export function filingWantsDocument(type: string, details: string[] = [], mode =
 
 const lit = (v: string) => `'${v.replace(/'/g, "''")}'`;
 
-/** Kind: function. The same rule as SQL, for a clean.filings alias (default `f`). Never null. */
-export function filingDocumentSql(alias = "f", mode = documentFilingsMode()): SQL {
+/**
+ * Kind: function. The same rule as SQL, for a clean.filings alias (default `f`). Never null. `people`: also keep the
+ * director / manager filings of investment-related companies (default: on with the "invest" scope).
+ */
+export function filingDocumentSql(alias = "f", mode = documentFilingsMode(), people = peopleFilingsOn()): SQL {
   if (mode === "all") return sql.raw("true");
+  const base = filingBaseSql(alias);
+  if (!people) return base;
+  const t = `lower(trim(${alias}.type))`;
+  const isPeople =
+    `(${PEOPLE_FILING_TYPES.map((p) => `${t} like ${lit(p + "%")}`).join(" or ")}` +
+    ` or exists (select 1 from jsonb_array_elements_text(${alias}.details) pd where ${PEOPLE_DETAIL_KEYWORDS.map((k) => `lower(pd) like ${lit(`%${k}%`)}`).join(" or ")}))`;
+  // The company check runs only for people filings (most filings never reach it).
+  return sql`(${base} or (${sql.raw(isPeople)} and exists (select 1 from staging.source_records ps join core.companies pe on pe.id = ps.company_id where ps.id = ${sql.raw(alias)}.source_record_id and ${investmentRelatedSql("pe")})))`;
+}
+
+function filingBaseSql(alias: string): SQL {
   const t = `lower(trim(${alias}.type))`;
   const latestOnly = (a: string) => `(${LATEST_ONLY_KEYWORDS.map((k) => `lower(${a}.type) like ${lit(`%${k}%`)}`).join(" or ")})`;
   // Latest-only family: kept when no newer filing of the family exists for the same company (date, then number).
