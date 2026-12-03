@@ -112,6 +112,44 @@ export function documentScopeSql(alias = "e", mode = documentScopeMode()): SQL {
   return sql`(${investmentRelatedSql(alias)} or ${cssf})`;
 }
 
+/**
+ * Kind: constant. Names of managers / administrators (not funds): left out of the people track unless the company
+ * is a fund, fund vehicle or GP by classification.
+ */
+export const MANAGER_NAME_PATTERN =
+  "(asset|fund|investment|wealth|portfolio|capital|real estate|property|alternative) manag|fund services|administration services|(^|[^a-z0-9])(manco|aifm)([^a-z0-9]|$)";
+const MANAGER_NAME_RE = new RegExp(MANAGER_NAME_PATTERN, "i");
+/** Kind: constant. Company kinds never in the people track (ManCos / AIFMs, service providers, banks). */
+export const PEOPLE_TRACK_EXCLUDED_KINDS = ["asset_manager", "service_provider", "bank", "financial_institution"] as const;
+
+/**
+ * Kind: function. The "people track": investment funds, GPs, HoldCos / SPVs and related vehicles whose director /
+ * manager filings are kept. ManCos, AIFMs (any CSSF manager licence), service providers, banks and financial
+ * institutions stay out, and so do manager-like names (MANAGER_NAME_PATTERN) unless classified as fund / GP / SPV.
+ */
+export function peopleTrack(c: DocumentScopeInput & { managerType?: string | null }): boolean {
+  if (!investmentRelated(c) || c.isServiceProvider || c.managerType) return false;
+  if ((PEOPLE_TRACK_EXCLUDED_KINDS as readonly string[]).includes(c.companyKind ?? "")) return false;
+  const fundish =
+    c.companyKind === "fund" ||
+    c.companyKind === "fund_vehicle" ||
+    (INVEST_FUND_ROLES as readonly string[]).includes(c.fundRole ?? "") ||
+    (FUND_LEGAL_VEHICLES as readonly string[]).includes(c.legalVehicle ?? "") ||
+    !!c.fundLaw;
+  return fundish || !MANAGER_NAME_RE.test(c.name ?? "");
+}
+
+/** Kind: function. peopleTrack() as SQL, for a companies alias. Never null. */
+export function peopleTrackSql(a = "e"): SQL {
+  const list = (xs: readonly string[]) => xs.map((r) => `'${r}'`).join(", ");
+  return sql`(${investmentRelatedSql(a)} and ${sql.raw(
+    `not coalesce(${a}.is_service_provider, false) and ${a}.manager_type is null and ${a}.company_kind not in (${list(PEOPLE_TRACK_EXCLUDED_KINDS)})` +
+      ` and (${a}.company_kind in ('fund', 'fund_vehicle') or coalesce(${a}.fund_role, '') in (${list(INVEST_FUND_ROLES)})` +
+      ` or coalesce(${a}.legal_vehicle, '') in (${list(FUND_LEGAL_VEHICLES)}) or ${a}.fund_law is not null` +
+      ` or coalesce(${a}.canonical_name, '') !~* '${MANAGER_NAME_PATTERN.replace(/'/g, "''")}')`,
+  )})`;
+}
+
 /** Kind: function. investmentRelated() as SQL, for a companies alias. Never null. */
 export function investmentRelatedSql(a = "e"): SQL {
   const list = (xs: readonly string[]) => xs.map((r) => `'${r}'`).join(", ");
@@ -170,10 +208,10 @@ export const documentFilingsLabel = () =>
   documentFilingsMode() === "all"
     ? "all filings"
     : "annual and consolidated accounts, coordinated articles, registration, domiciliation / dissolution / liquidation filings, the latest FCP management regulations of each company, and modifications of trade name / registered office / auditor / associates / capital" +
-      (peopleFilingsOn() ? "; for funds, GPs and other investment companies also changes of directors / managers / daily management, and resignations" : "");
+      (peopleFilingsOn() ? "; for investment funds, GPs, HoldCos / SPVs and related vehicles (not ManCos / AIFMs / service providers) also changes of directors / managers / daily management, and resignations" : "");
 
 /**
- * Kind: constant. For investment-related companies (funds, GPs, holdings…; "invest" scope only), the filings about
+ * Kind: constant. For the people track (peopleTrack: funds, GPs, HoldCos / SPVs…; "invest" scope only), the filings about
  * the people who run them are kept too: the directors / managers / daily-management delegates show whether a fund
  * administrator's or domiciliation agent's staff sit on the fund's or GP's board. Matched as parts of a filing
  * detail, English and French LBR wording…
@@ -200,7 +238,7 @@ export const peopleFilingsOn = () => documentScopeMode() === "invest";
 /**
  * Kind: function. Is this filing's document worth keeping? `isLatestOfFamily`: for latest-only types (management
  * regulations), whether no newer filing of that family exists for the company (the SQL rule checks it itself).
- * `investmentCompany`: the company is investment-related (investmentRelated) and people filings are on.
+ * `investmentCompany`: the company is in the people track (peopleTrack) and people filings are on.
  */
 export function filingWantsDocument(type: string, details: string[] = [], mode = documentFilingsMode(), isLatestOfFamily = true, investmentCompany = false): boolean {
   if (mode === "all") return true;
@@ -228,7 +266,7 @@ export function filingDocumentSql(alias = "f", mode = documentFilingsMode(), peo
     `(${PEOPLE_FILING_TYPES.map((p) => `${t} like ${lit(p + "%")}`).join(" or ")}` +
     ` or exists (select 1 from jsonb_array_elements_text(${alias}.details) pd where ${PEOPLE_DETAIL_KEYWORDS.map((k) => `lower(pd) like ${lit(`%${k}%`)}`).join(" or ")}))`;
   // The company check runs only for people filings (most filings never reach it).
-  return sql`(${base} or (${sql.raw(isPeople)} and exists (select 1 from staging.source_records ps join core.companies pe on pe.id = ps.company_id where ps.id = ${sql.raw(alias)}.source_record_id and ${investmentRelatedSql("pe")})))`;
+  return sql`(${base} or (${sql.raw(isPeople)} and exists (select 1 from staging.source_records ps join core.companies pe on pe.id = ps.company_id where ps.id = ${sql.raw(alias)}.source_record_id and ${peopleTrackSql("pe")})))`;
 }
 
 function filingBaseSql(alias: string): SQL {

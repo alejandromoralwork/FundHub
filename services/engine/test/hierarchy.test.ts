@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { consolidate, type Claim } from "@fundhub/engine-db/core/golden";
 import { registryStatus } from "@fundhub/engine-db/core/registry";
-import { documentScopeMode, documentScopeSql, filingWantsDocument, wantsDocuments } from "@fundhub/engine-db/core/document-scope";
+import { documentScopeMode, documentScopeSql, filingWantsDocument, peopleTrack, wantsDocuments } from "@fundhub/engine-db/core/document-scope";
 import { isPdf } from "../src/capture-server";
 
 const addr = (postcode: string) => ({ raw: `1 rue X, L-${postcode} Luxembourg`, postcode });
@@ -153,6 +153,27 @@ test("document filings: investment companies also keep their director / manager 
   assert.equal(other("Modification relating solely to authorized representatives", ["Administrator(s)/Manager(s)"]), false);
   assert.equal(other("Resignation", ["Administrator(s)/Manager(s)"]), false);
   assert.equal(other("Modification", ["Registered office"]), true);
+});
+
+test("people track: funds, GPs, HoldCos — never ManCos / AIFMs / service providers / banks", () => {
+  const base = { isServiceProvider: false, fundRole: null, companyKind: "corporate", hasCssf: false, managerType: null };
+  assert.equal(peopleTrack({ ...base, companyKind: "fund", fundRole: "standalone_fund", name: "Alpha Fund SCSp" }), true);
+  assert.equal(peopleTrack({ ...base, companyKind: "fund_vehicle", fundRole: "general_partner", name: "Alpha GP S.à r.l." }), true);
+  assert.equal(peopleTrack({ ...base, name: "NBSF IV GP SARL" }), true);
+  assert.equal(peopleTrack({ ...base, name: "Clay Topco S.à r.l." }), true);
+  assert.equal(peopleTrack({ ...base, name: "MILANO HOLDINGS S.À R.L." }), true);
+  // ManCos / AIFMs (licence or kind), service providers, banks.
+  assert.equal(peopleTrack({ ...base, companyKind: "asset_manager", managerType: "aifm_authorised", isServiceProvider: true, name: "Aermont Capital Management S.à r.l." }), false);
+  assert.equal(peopleTrack({ ...base, companyKind: "asset_manager", managerType: "ucits_manco", fundRole: "general_partner", name: "X GP" }), false);
+  assert.equal(peopleTrack({ ...base, companyKind: "service_provider", isServiceProvider: true, name: "UBS Fund Administration Services" }), false);
+  assert.equal(peopleTrack({ ...base, companyKind: "bank", name: "Some Capital Bank" }), false);
+  // Manager-like names without a fund / GP classification.
+  assert.equal(peopleTrack({ ...base, name: "Belem Capital Management S.à r.l." }), false);
+  assert.equal(peopleTrack({ ...base, name: "Nord Est Asset Management" }), false);
+  // …but a fund form keeps a fund named like a manager.
+  assert.equal(peopleTrack({ ...base, legalVehicle: "sicav", name: "HILL SAMUEL ASSET MANAGEMENT SICAV" }), true);
+  // Not investment-related at all.
+  assert.equal(peopleTrack({ ...base, name: "Boulangerie Schmit S.à r.l." }), false);
 });
 
 test("document filings: only the useful filing types keep their PDF", () => {
