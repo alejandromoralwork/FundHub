@@ -672,11 +672,11 @@
   }
 
   /** After a document click: nothing on screen (no check, no download) this long → scroll + key presses, repeated. */
-  const DOC_NUDGE_MS = 5_000;
+  const DOC_NUDGE_MS = 3_500;
   /** …still nothing this long → click the same document again (once; no request left the page, so no double download). */
-  const DOC_RECLICK_MS = 8_000;
+  const DOC_RECLICK_MS = 7_000;
   /** …and still nothing this long → "stalled" (the caller reloads the page). */
-  const DOC_STALL_RELOAD_MS = 20_000;
+  const DOC_STALL_RELOAD_MS = 14_000;
   /**
    * Waits for the clicked document. LBR's certificate check sometimes only appears after page activity: while
    * neither the check nor the document request shows up, the page is nudged (scroll, mouse, keys) every

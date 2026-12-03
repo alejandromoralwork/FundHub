@@ -221,10 +221,10 @@ Run the autopilot in as many tabs, windows or browsers as you like. **The engine
   - `<data>/engine/logs/extension-YYYY-MM-DD.jsonl`;
   - `GET /coord/log?n=200`.
 - **Redirected to LBR's home page (0.11.3):** LBR sometimes answers a company it can't show by sending the tab to its home page, where the extension's page script doesn't run. The background script watches every autopilot tab. If the tab stays for 8 s on an LBR page that isn't a company page, a search list, the certificate check or the access-limit page, it skips the company the tab was sent to and opens the next company from the engine. The run log records it as `redirect`. After 5 such redirects in a row the run stops, because that usually means the LBR login was lost.
-- **Check that never appears (0.11.5, 0.11.6):** after each document click, while neither LBR's certificate check nor the document download has shown up, the extension does this:
-  - after 5 s, and every 5 s after that, it scrolls the page, moves the mouse and presses keys (arrows, page up/down, Shift);
-  - after 8 s it clicks the same document again, once. This is safe because no request has left the page yet, so it can't cause a double download. The run log records `reclick` when that brings the document.
-  - after 20 s it reloads the page, and the document run resumes by itself. The run log records `stalled`.
+- **Check that never appears (0.11.5–0.11.7):** after each document click, while neither LBR's certificate check nor the document download has shown up, the extension does this:
+  - after 3.5 s, and again about every 3.5 s, it scrolls the page, moves the mouse and presses keys (arrows, page up/down, Shift);
+  - after 7 s it clicks the same document again, once. This is safe because no request has left the page yet, so it can't cause a double download. The run log records `reclick` when that brings the document.
+  - after 14 s it reloads the page, and the document run resumes by itself. The run log records `stalled`.
 
   A certificate check or download on screen restarts the clock. A page can be reloaded at most 3 times per company.
 - **See the instances:** `GET /coord` on the engine lists the running instances, their company, their state and when each was last seen.
